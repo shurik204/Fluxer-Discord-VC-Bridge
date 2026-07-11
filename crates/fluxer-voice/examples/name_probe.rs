@@ -51,10 +51,25 @@ fn run() -> anyhow::Result<()> {
 async fn probe() -> anyhow::Result<()> {
     let url = env("FLUXER_GATEWAY_URL")?;
     let token = env("FLUXER_POOL_TOKEN_1")?;
+    let bot_id = env("FLUXER_POOL_APP_ID_1")?; // the pool bot's own user id
     let guild = env("FLUXER_GUILD_ID")?;
     let wanted = std::env::var("FLUXER_VOICE_CHANNEL_ID").ok().filter(|s| !s.is_empty());
 
-    // 1. Log the pool bot into the gateway and find the channel.
+    // 1. Set the bot's guild NICKNAME via REST — the mechanism we're testing.
+    //    (LiveKit set_name is blocked by Fluxer; Fluxer renders voice names from
+    //    guild-member data, like Discord.)
+    let status = reqwest::Client::new()
+        .patch(format!("https://api.fluxer.app/v1/guilds/{guild}/members/{bot_id}"))
+        .header("Authorization", format!("Bot {token}"))
+        .json(&serde_json::json!({ "nick": DISPLAY_NAME }))
+        .send()
+        .await?;
+    println!("nickname PATCH → HTTP {}", status.status());
+    if !status.status().is_success() {
+        println!("  body: {}", status.text().await.unwrap_or_default());
+    }
+
+    // 2. Log in, find the channel, join voice.
     let gw = Gateway::connect(GatewayConfig::new(url, token)).await?;
     gw.wait_ready().await;
     let channel = wanted
@@ -62,15 +77,12 @@ async fn probe() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no voice channel found (check FLUXER_GUILD_ID / bot membership)"))?;
     println!("joining channel {channel} as pool bot…");
 
-    // 2. Join voice → LiveKit token, connect the media leg.
     let voice = gw.join_and_get_server(&guild, &channel).await?;
     let fluxer = FluxerVoice::connect(&voice.endpoint, &voice.token, MixStrategy::default(), 2, None).await?;
 
-    // 3. Rename the participant — the thing we're testing.
-    fluxer.set_name(DISPLAY_NAME).await?;
-    println!("\n★ set participant name to \"{DISPLAY_NAME}\".");
-    println!("  → Open Fluxer, join this voice channel, and check the bot's name.");
-    println!("  → If it shows \"{DISPLAY_NAME}\", per-user naming works. Ctrl-C to stop.\n");
+    println!("\n★ set guild nickname to \"{DISPLAY_NAME}\" and joined voice.");
+    println!("  → Open Fluxer, look at this voice channel, and check the bot's name.");
+    println!("  → If it shows \"{DISPLAY_NAME}\", per-user naming works via nicknames. Ctrl-C to stop.\n");
 
     // 4. Publish a soft tone for a while so it's visibly + audibly present.
     let mut phase = 0.0f32;
