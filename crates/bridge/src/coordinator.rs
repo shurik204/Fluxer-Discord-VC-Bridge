@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use discord_voice::DiscordVoice;
+use discord_voice::{DiscordVoice, Receive};
 use fluxer_gateway::{Gateway, GatewayConfig};
 use fluxer_voice::FluxerVoice;
 use tracing::{error, info};
@@ -148,7 +148,7 @@ async fn bridge_pair(
         d_guild.parse().context("DISCORD_GUILD_ID must be numeric")?,
         pair.discord_channel.parse().context("Discord channel id must be numeric")?,
         user_id,
-        strategy,
+        Receive::Mixed(strategy),
     )
     .await?;
 

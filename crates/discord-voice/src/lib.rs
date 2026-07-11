@@ -13,9 +13,11 @@
 //!
 //! [Songbird]: https://docs.rs/songbird
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{mix_into, AudioFrame, MixStrategy, CHANNELS, FRAME_LEN, SAMPLE_RATE};
@@ -30,14 +32,27 @@ use symphonia_core::io::MediaSource;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+/// How a connection delivers the audio it receives.
+pub enum Receive {
+    /// Mix all speakers into one stream (read via [`DiscordVoice::recv_frame`]).
+    Mixed(MixStrategy),
+    /// Emit one frame per speaker, tagged with the Discord user id (read via
+    /// [`DiscordVoice::recv_source`]). Used by the primary bot in per-user mode.
+    PerSource,
+    /// Don't receive at all — playback-only pool bots.
+    None,
+}
+
 /// A connected Discord voice session.
 pub struct DiscordVoice {
     /// Kept alive so the connection and playback stay up; dropping it leaves.
     _driver: Driver,
-    /// Frames to play into Discord (the mixed audio from the Fluxer side).
+    /// Frames to play into Discord (audio from the Fluxer side).
     outgoing: flume::Sender<AudioFrame>,
-    /// Mixed audio from Discord speakers (to publish into Fluxer).
-    incoming: mpsc::Receiver<AudioFrame>,
+    /// Mixed audio from Discord speakers (`Receive::Mixed`).
+    incoming: Option<mpsc::Receiver<AudioFrame>>,
+    /// Per-speaker `(user_id, frame)` audio (`Receive::PerSource`).
+    incoming_source: Option<mpsc::Receiver<(String, AudioFrame)>>,
     /// Count of dropped playback frames (for rate-limited logging).
     dropped: AtomicU64,
 }
@@ -52,7 +67,7 @@ impl DiscordVoice {
         guild_id: u64,
         channel_id: u64,
         user_id: u64,
-        strategy: MixStrategy,
+        receive: Receive,
     ) -> anyhow::Result<Self> {
         let info = ConnectionInfo {
             channel_id: ChannelId(nonzero(channel_id, "channel_id")?),
@@ -63,17 +78,34 @@ impl DiscordVoice {
             user_id: UserId(nonzero(user_id, "user_id")?),
         };
 
-        // Fully decode incoming Opus to PCM so we can mix it.
         // Decode Opus → PCM. DecodeConfig defaults to 48 kHz stereo (our format).
         let mut driver =
             Driver::new(Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default())));
 
-        // Inbound: mix all speakers on every 20 ms VoiceTick.
-        let (in_tx, in_rx) = mpsc::channel::<AudioFrame>(64);
-        driver.add_global_event(
-            Event::Core(CoreEvent::VoiceTick),
-            VoiceMixer { tx: in_tx, strategy },
-        );
+        // Inbound: set up receive per the requested mode.
+        let mut incoming = None;
+        let mut incoming_source = None;
+        match receive {
+            Receive::Mixed(strategy) => {
+                let (tx, rx) = mpsc::channel::<AudioFrame>(64);
+                driver.add_global_event(Event::Core(CoreEvent::VoiceTick), VoiceMixer { tx, strategy });
+                incoming = Some(rx);
+            }
+            Receive::PerSource => {
+                let ssrc_map: Arc<Mutex<HashMap<u32, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+                driver.add_global_event(
+                    Event::Core(CoreEvent::SpeakingStateUpdate),
+                    SsrcMap(ssrc_map.clone()),
+                );
+                let (tx, rx) = mpsc::channel::<(String, AudioFrame)>(128);
+                driver.add_global_event(
+                    Event::Core(CoreEvent::VoiceTick),
+                    PerSourceReceiver { tx, ssrc_map },
+                );
+                incoming_source = Some(rx);
+            }
+            Receive::None => {}
+        }
         // Surface why a playback track ends/errors (diagnostics).
         driver.add_global_event(Event::Track(TrackEvent::Error), TrackDiag);
         driver.add_global_event(Event::Track(TrackEvent::End), TrackDiag);
@@ -91,7 +123,13 @@ impl DiscordVoice {
         driver.play_input(input);
         info!("playing bridge audio into Discord");
 
-        Ok(Self { _driver: driver, outgoing: out_tx, incoming: in_rx, dropped: AtomicU64::new(0) })
+        Ok(Self {
+            _driver: driver,
+            outgoing: out_tx,
+            incoming,
+            incoming_source,
+            dropped: AtomicU64::new(0),
+        })
     }
 
     /// Queue a frame to play into Discord (drops it if playback has fallen behind).
@@ -104,9 +142,21 @@ impl DiscordVoice {
         }
     }
 
-    /// Await the next mixed frame from Discord speakers.
+    /// Await the next mixed frame (`Receive::Mixed`). Never resolves in other modes.
     pub async fn recv_frame(&mut self) -> Option<AudioFrame> {
-        self.incoming.recv().await
+        match &mut self.incoming {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Await the next per-speaker `(user_id, frame)` (`Receive::PerSource`).
+    /// Never resolves in other modes.
+    pub async fn recv_source(&mut self) -> Option<(String, AudioFrame)> {
+        match &mut self.incoming_source {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -143,6 +193,49 @@ impl EventHandler for VoiceMixer {
                 let mut out = AudioFrame::silence();
                 mix_into(self.strategy, &slices, &mut out.samples);
                 let _ = self.tx.try_send(out); // drop under backpressure
+            }
+        }
+        None
+    }
+}
+
+/// Tracks the SSRC → Discord user-id mapping from speaking-state updates, so
+/// per-source frames can be tagged with who is speaking.
+struct SsrcMap(Arc<Mutex<HashMap<u32, u64>>>);
+
+#[async_trait]
+impl EventHandler for SsrcMap {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::SpeakingStateUpdate(s) = ctx {
+            if let Some(uid) = s.user_id {
+                self.0.lock().unwrap().insert(s.ssrc, uid.0);
+            }
+        }
+        None
+    }
+}
+
+/// Emits one frame per speaking user each tick, tagged with the user id (or
+/// `ssrc:<n>` until it's mapped), for per-user routing.
+struct PerSourceReceiver {
+    tx: mpsc::Sender<(String, AudioFrame)>,
+    ssrc_map: Arc<Mutex<HashMap<u32, u64>>>,
+}
+
+#[async_trait]
+impl EventHandler for PerSourceReceiver {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::VoiceTick(tick) = ctx {
+            let map = self.ssrc_map.lock().unwrap();
+            for (ssrc, data) in &tick.speaking {
+                let Some(pcm) = &data.decoded_voice else { continue };
+                let frame = if pcm.len() >= FRAME_LEN {
+                    AudioFrame::from_stereo(pcm)
+                } else {
+                    AudioFrame::from_mono(pcm)
+                };
+                let user = map.get(ssrc).map(|u| u.to_string()).unwrap_or_else(|| format!("ssrc:{ssrc}"));
+                let _ = self.tx.try_send((user, frame));
             }
         }
         None
