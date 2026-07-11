@@ -1,0 +1,93 @@
+//! Configuration, loaded from environment variables (and `.env` via dotenvy).
+//!
+//! Nothing here hard-fails on a missing value: we load whatever is present so
+//! the preflight check can show you *exactly* what is still unset. The voice
+//! edges (added later) will assert the fields they actually need at start-up.
+
+use bridge_core::MixStrategy;
+
+/// Read an env var, treating empty/whitespace as unset.
+fn opt(key: &str) -> Option<String> {
+    std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// One credential/config field plus whether it holds a secret (for redaction).
+pub struct Field {
+    pub key: &'static str,
+    pub value: Option<String>,
+    pub secret: bool,
+    /// Whether the bridge needs this to actually connect and run.
+    pub required: bool,
+}
+
+impl Field {
+    fn new(key: &'static str, secret: bool, required: bool) -> Self {
+        Self { key, value: opt(key), secret, required }
+    }
+
+    /// Value safe to print: secrets become `set (hidden)`, others print plainly.
+    pub fn display(&self) -> String {
+        match (&self.value, self.secret) {
+            (None, _) => "—".to_string(),
+            (Some(_), true) => "set (hidden)".to_string(),
+            (Some(v), false) => v.clone(),
+        }
+    }
+}
+
+/// Everything the bridge reads from the environment.
+pub struct Config {
+    pub fields: Vec<Field>,
+    pub mix_strategy: MixStrategy,
+    pub mix_strategy_raw: Option<String>,
+    pub jitter_frames: usize,
+    pub log_dir: String,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        // Order here is the order the preflight prints them.
+        let fields = vec![
+            // ── Discord ──────────────────────────────────────────────────────
+            Field::new("DISCORD_BOT_TOKEN", true, true),
+            Field::new("DISCORD_APPLICATION_ID", false, false),
+            Field::new("DISCORD_PUBLIC_KEY", false, false),
+            Field::new("DISCORD_CLIENT_ID", false, false),
+            Field::new("DISCORD_CLIENT_SECRET", true, false),
+            Field::new("DISCORD_GUILD_ID", false, true),
+            Field::new("DISCORD_VOICE_CHANNEL_ID", false, true),
+            // ── Fluxer ───────────────────────────────────────────────────────
+            Field::new("FLUXER_BOT_TOKEN", true, true),
+            Field::new("FLUXER_APPLICATION_ID", false, false),
+            Field::new("FLUXER_PUBLIC_KEY", false, false),
+            Field::new("FLUXER_CLIENT_ID", false, false),
+            Field::new("FLUXER_CLIENT_SECRET", true, false),
+            Field::new("FLUXER_GATEWAY_URL", false, true),
+            Field::new("FLUXER_GUILD_ID", false, true),
+            Field::new("FLUXER_VOICE_CHANNEL_ID", false, true),
+        ];
+
+        let mix_strategy_raw = opt("BRIDGE_MIX_STRATEGY");
+        let mix_strategy = mix_strategy_raw
+            .as_deref()
+            .and_then(MixStrategy::parse)
+            .unwrap_or_default();
+
+        let jitter_frames = opt("BRIDGE_JITTER_FRAMES")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+
+        let log_dir = opt("BRIDGE_LOG_DIR").unwrap_or_else(|| "./logs".to_string());
+
+        Self { fields, mix_strategy, mix_strategy_raw, jitter_frames, log_dir }
+    }
+
+    /// Required fields that are still unset — empty means "ready to connect".
+    pub fn missing_required(&self) -> Vec<&'static str> {
+        self.fields
+            .iter()
+            .filter(|f| f.required && f.value.is_none())
+            .map(|f| f.key)
+            .collect()
+    }
+}

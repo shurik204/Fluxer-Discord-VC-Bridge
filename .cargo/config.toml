@@ -1,0 +1,18 @@
+# Build settings for the voice bridge.
+#
+# Both settings below exist to make the LiveKit crate (which vendors a prebuilt
+# libwebrtc) build on Windows/MSVC. They are harmless for the pure-Rust crates.
+
+[build]
+# Windows MAX_PATH (260 chars) workaround. libwebrtc's header tree nests so deep
+# that build paths blow past 260 chars and cl.exe fails with C1083 "cannot open
+# include file" — even though the file is on disk. Keeping artifacts near the
+# drive root fixes it. Change this to any short path on your machine.
+# (On non-Windows you can delete this [build] section.)
+target-dir = "D:/bt"
+
+[target.x86_64-pc-windows-msvc]
+# The prebuilt libwebrtc is compiled against the *static* CRT (/MT). Without
+# this, Rust links the *dynamic* CRT (/MD) and the build fails at link time with
+# `LNK2038: MT_StaticRelease doesn't match MD_DynamicRelease`.
+rustflags = ["-C", "target-feature=+crt-static"]

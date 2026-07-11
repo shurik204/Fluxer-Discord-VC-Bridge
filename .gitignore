@@ -1,0 +1,11 @@
+# Rust build output (this project uses a short target-dir; see .cargo/config.toml)
+/target
+/bt
+
+# Secrets and local runtime state
+.env
+/logs
+
+# OS / editor
+Thumbs.db
+.DS_Store

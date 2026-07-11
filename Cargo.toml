@@ -1,0 +1,31 @@
+# Voice bridge: Discord ⇆ Fluxer.
+# Workspace root. Each concern is its own crate so the audio core stays
+# I/O-free and unit-testable, while the network/media edges live separately.
+[workspace]
+resolver = "2"
+members = [
+    "crates/bridge-core",
+    "crates/bridge",
+    # Added in later phases (kept out until their native deps are proven):
+    # "crates/discord-voice",
+    # "crates/fluxer-voice",
+]
+
+# Dependency versions are pinned once here and referenced from each crate with
+# `foo = { workspace = true }`, so all crates stay in lockstep.
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+dashmap = "6"
+dotenvy = "0.15"
+tracing-appender = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

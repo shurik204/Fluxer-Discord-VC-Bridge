@@ -1,0 +1,9 @@
+[package]
+name = "bridge-core"
+version = "0.1.0"
+edition = "2021"
+description = "I/O-free audio types and mixing for the Discord ⇆ Fluxer voice bridge."
+
+[dependencies]
+# Intentionally empty: this crate is pure logic so it can be tested without a
+# network, audio device, or async runtime. Keep it that way.
