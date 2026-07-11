@@ -26,7 +26,8 @@ thiserror = "2"
 dashmap = "6"
 dotenvy = "0.15"
 tracing-appender = "0.2"
-livekit = "0.7.51"
+# default features give no TLS, so the signal client can't reach wss://; add rustls.
+livekit = { version = "0.7.51", features = ["rustls-tls-native-roots"] }
 songbird = { version = "0.6", default-features = false, features = ["driver", "receive", "rustls", "tungstenite", "gateway"] }
 async-trait = "0.1"
 

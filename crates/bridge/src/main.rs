@@ -14,8 +14,20 @@ mod wiring;
 use config::Config;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // LiveKit/WebRTC build very large async futures, and the Windows main thread
+    // only gets a 1 MB stack — driving those with block_on there overflows it.
+    // Run everything on a thread with a generous stack instead.
+    std::thread::Builder::new()
+        .name("bridge".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(run_app)
+        .expect("failed to spawn bridge thread")
+        .join()
+        .expect("bridge thread panicked")
+}
+
+fn run_app() -> anyhow::Result<()> {
     // Load .env if present; ignore "not found" so env-only setups still work.
     let _ = dotenvy::dotenv();
 
@@ -23,27 +35,43 @@ async fn main() -> anyhow::Result<()> {
     let _log_guard = init_logging(&cfg.log_dir)?;
 
     match Mode::from_args() {
-        Mode::Check => preflight(&cfg),
-        Mode::Run => {
+        Mode::Check => {
             preflight(&cfg);
-            let missing = cfg.missing_required();
-            if !missing.is_empty() {
-                tracing::error!(?missing, "cannot start: required config missing — fill in .env");
-                return Ok(());
-            }
-            supervisor::announce();
-            // Run until Ctrl-C; the supervisor otherwise reconnects forever.
-            tokio::select! {
-                _ = supervisor::run(&cfg) => {}
-                _ = tokio::signal::ctrl_c() => tracing::info!("shutdown requested; exiting"),
-            }
+            return Ok(());
+        }
+        Mode::Help => {
+            print_help();
+            return Ok(());
         }
         Mode::SelfTest => {
             preflight(&cfg);
             tracing::warn!("--selftest (test-tone injection) is not implemented yet");
+            return Ok(());
         }
-        Mode::Help => print_help(),
+        Mode::Run => {}
     }
+
+    preflight(&cfg);
+    let missing = cfg.missing_required();
+    if !missing.is_empty() {
+        tracing::error!(?missing, "cannot start: required config missing — fill in .env");
+        return Ok(());
+    }
+
+    // Worker threads also get a large stack (media legs run there).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .build()?;
+
+    runtime.block_on(async {
+        supervisor::announce();
+        // Run until Ctrl-C; the supervisor otherwise reconnects forever.
+        tokio::select! {
+            _ = supervisor::run(&cfg) => {}
+            _ = tokio::signal::ctrl_c() => tracing::info!("shutdown requested; exiting"),
+        }
+    });
     Ok(())
 }
 
