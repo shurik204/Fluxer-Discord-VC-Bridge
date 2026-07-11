@@ -13,6 +13,7 @@
 //! We never subscribe to our own track, so there is no feedback path.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +41,8 @@ pub struct FluxerVoice {
     /// The LiveKit room; kept alive, and closed explicitly on teardown so the
     /// bot doesn't linger as a ghost participant.
     room: Arc<Room>,
+    /// Count of dropped publish frames (for rate-limited logging).
+    dropped: AtomicU64,
 }
 
 impl FluxerVoice {
@@ -81,13 +84,17 @@ impl FluxerVoice {
         spawn_publisher(source, outgoing_rx);
 
         // ── Subscribe: re-frame + buffer + mix on a 20 ms tick ──────────────
+        // `connected` flips to false if the room drops, which stops the mixer so
+        // `recv_frame` returns None and the coordinator tears the bridge down
+        // (and reconnects) instead of publishing into a dead room.
+        let connected = Arc::new(AtomicBool::new(true));
         let buffers: Buffers = Arc::new(Mutex::new(HashMap::new()));
-        spawn_subscriber(room_events, buffers.clone(), jitter_frames, bot_user_id);
+        spawn_subscriber(room_events, buffers.clone(), jitter_frames, bot_user_id, connected.clone());
 
         let (incoming_tx, incoming_rx) = mpsc::channel::<AudioFrame>(64);
-        spawn_mixer(buffers, incoming_tx, strategy);
+        spawn_mixer(buffers, incoming_tx, strategy, connected);
 
-        Ok(Self { outgoing: outgoing_tx, incoming: incoming_rx, room })
+        Ok(Self { outgoing: outgoing_tx, incoming: incoming_rx, room, dropped: AtomicU64::new(0) })
     }
 
     /// Cleanly disconnect from the LiveKit room. Without this, dropping the room
@@ -104,7 +111,10 @@ impl FluxerVoice {
     /// the publisher has fallen behind, rather than blocking the caller.
     pub async fn send_frame(&self, frame: AudioFrame) {
         if self.outgoing.try_send(frame).is_err() {
-            warn!("fluxer publish queue full — dropping a frame");
+            let n = self.dropped.fetch_add(1, Ordering::Relaxed);
+            if n % 250 == 0 {
+                warn!(dropped_total = n + 1, "fluxer publish queue full — dropping frames");
+            }
         }
     }
 
@@ -138,6 +148,7 @@ fn spawn_subscriber(
     buffers: Buffers,
     jitter_frames: usize,
     bot_user_id: Option<String>,
+    connected: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
@@ -165,11 +176,14 @@ fn spawn_subscriber(
                 }
                 RoomEvent::Disconnected { reason } => {
                     warn!(?reason, "disconnected from LiveKit room");
+                    connected.store(false, Ordering::Relaxed);
                     break;
                 }
                 _ => {}
             }
         }
+        // Event stream ended (e.g. room closed) → make sure the mixer stops too.
+        connected.store(false, Ordering::Relaxed);
     });
 }
 
@@ -196,12 +210,22 @@ fn spawn_track_reader(audio: RemoteAudioTrack, key: String, buffers: Buffers) {
 }
 
 /// Every 20 ms, pull one frame per active source and mix them into `incoming`.
-fn spawn_mixer(buffers: Buffers, tx: mpsc::Sender<AudioFrame>, strategy: MixStrategy) {
+/// Stops once `connected` goes false (room dropped), which closes `incoming`.
+fn spawn_mixer(
+    buffers: Buffers,
+    tx: mpsc::Sender<AudioFrame>,
+    strategy: MixStrategy,
+    connected: Arc<AtomicBool>,
+) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(20));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            if !connected.load(Ordering::Relaxed) {
+                debug!("room disconnected — stopping mixer");
+                break;
+            }
             let frames: Vec<AudioFrame> = {
                 let mut map = buffers.lock().unwrap();
                 map.values_mut().map(|b| b.pull()).collect()

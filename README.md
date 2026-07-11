@@ -1,86 +1,141 @@
-# Voice Bridge — Discord ⇆ Fluxer
+# Discord ⇆ Fluxer Voice Bridge
 
-One Rust binary that relays **live voice both directions** between a Discord and a
-[Fluxer](https://fluxer.app) server. It joins each side as a bot, mixes every
-speaker on one side, and republishes that mix to the other.
+A single Rust program that relays **live voice in both directions** between a
+[Discord](https://discord.com) server and a [Fluxer](https://fluxer.app) server.
+Talk in a Discord voice channel and be heard in the matching Fluxer channel — and
+the other way around.
 
-**Channels are auto-discovered by name.** The bot watches the voice channels in
-both servers and, whenever a channel **name exists on both sides with people in
-both**, it joins both and bridges them — then leaves when a side empties. Matching
-is case-insensitive and whitespace-trimmed. Because a bot can only be in one voice
-channel per server at a time, **one pair is bridged at a time** (first match wins;
-it frees up when that pair empties). You configure the two *servers* (guild IDs),
-not the channels.
+It **discovers channels by name**: whenever a voice channel with the same name
+exists on both servers and has people on both sides, the bot joins both and bridges
+them, then leaves when a side empties. You configure the two *servers*, not
+individual channels.
 
-Both stacks carry 48 kHz Opus and their Rust SDKs expose decoded PCM
-([Songbird](https://crates.io/crates/songbird) for Discord, the
-[`livekit`](https://crates.io/crates/livekit) crate for Fluxer, whose voice runs on
-LiveKit), so the bridge just **mixes PCM** in the middle — each SDK does its own Opus.
+> **Status:** working against hosted **fluxer.app**. Fluxer's bot and voice APIs
+> are still alpha and largely undocumented, so treat the Fluxer side as
+> experimental — details may change under you.
 
-## Status
+## Features
 
-| Component | State |
-|-----------|-------|
-| `bridge-core` — audio types, 3 mixers, jitter buffer | ✅ built + unit-tested |
-| `fluxer-gateway` — Discord-compatible gateway → LiveKit token | ✅ built + unit-tested |
-| `fluxer-voice` — LiveKit room: publish + subscribe/mix PCM | ✅ builds |
-| `discord-voice` — Songbird: connect, receive/mix, play PCM | ✅ builds |
-| `bridge` — config, logging, both gateways wired, supervisor | ✅ builds + runs |
-| Native builds on Windows (MAX_PATH, static CRT, CMake) | ✅ solved in `.cargo/config.toml` |
-| **Live audio verification** | ⏳ needs your Discord + Fluxer credentials |
+- **Bidirectional** live voice, mixed per side and relayed to the other.
+- **Name-based auto-discovery** — matches voice channels by name (case-insensitive,
+  whitespace-trimmed) across both servers, joining and leaving dynamically as people
+  come and go.
+- **Three mixing strategies** — `saturating_sum`, `average`, `soft_clip` — selectable
+  at runtime.
+- **Self-healing** — reconnects gateways and media rooms with exponential backoff,
+  and leaves cleanly (no lingering "ghost" participants).
+- **Structured logging** to the console and rolling log files.
+- **All-Rust, one binary** — [Songbird](https://crates.io/crates/songbird) for
+  Discord voice, the [`livekit`](https://crates.io/crates/livekit) SDK for Fluxer.
 
-Feature-complete and builds end-to-end. What remains is running it against real
-bots — start with the Phase-0 spike (`cargo run -p fluxer-gateway --example spike`)
-to confirm Fluxer's voice token, then `.\run.ps1`.
+## How it works
+
+Discord and Fluxer use completely different voice transports — Discord's custom
+UDP/Opus, and Fluxer's [LiveKit](https://livekit.io) (WebRTC) — but both Rust SDKs
+hand you **decoded 48 kHz PCM** at the edge. The bridge normalizes everything to one
+20 ms stereo PCM frame, mixes, and lets each SDK re-encode at its own boundary:
+
+```
+Discord speakers ──Songbird receive──▶ mix ──▶ LiveKit publish ──▶ heard in Fluxer
+Fluxer speakers  ──LiveKit subscribe─▶ mix ──▶ Songbird play    ──▶ heard in Discord
+```
+
+Fluxer's gateway is deliberately Discord-wire-compatible, so a single lightweight
+gateway client drives both sides: it performs the `VOICE_STATE_UPDATE` →
+`VOICE_SERVER_UPDATE` handshake to obtain each side's voice server (Discord's voice
+endpoint, or Fluxer's LiveKit URL + access token).
+
+## Requirements
+
+- **Rust** (stable). On Windows you need the MSVC toolchain — the LiveKit SDK builds
+  native WebRTC.
+- **A Discord bot** — create an app in the
+  [Discord Developer Portal](https://discord.com/developers/applications), add a bot,
+  copy its token, and invite it to your server with **Connect** and **Speak**
+  permissions. It uses the `GUILD_VOICE_STATES` intent (not privileged).
+- **A Fluxer bot** — create an account and a bot on [fluxer.app](https://fluxer.app)
+  and copy its token.
+
+Both bots must be members of their respective servers.
 
 ## Quick start
 
 ```powershell
-.\run.ps1            # Windows: seeds .env, builds, runs preflight
+# Windows
+.\run.ps1
 ```
 ```bash
-./run.sh             # Linux/macOS/WSL
+# Linux / macOS / WSL
+./run.sh
 ```
 
-First run copies `.env.example` → `.env`. Fill in your Discord and Fluxer
-tokens/ids (see comments in that file), then run again. The preflight prints every
-credential as ✓ set / ✗ missing (required) / · optional, and won't leak secrets.
+The first run copies `.env.example` to `.env`. Fill in your two bot tokens and the
+two server (guild) IDs, then run again. `bridge --check` runs a **preflight** that
+shows which settings are present — with secrets hidden — without connecting.
+
+To bridge a conversation, create a voice channel with the **same name** on both
+servers (e.g. `General`), put someone in each, and the bot joins both automatically.
 
 ## Configuration
 
-All config is environment variables, loaded from `.env`. Highlights:
+Everything is set through environment variables in `.env` (see `.env.example` for
+the complete, commented list). The essentials:
 
-- **Credentials** — `DISCORD_*` and `FLUXER_*` bot tokens, application/client ids,
-  public keys, client secrets, guild + voice-channel ids.
-- **`BRIDGE_MIX_STRATEGY`** — how overlapping speakers combine:
-  - `saturating_sum` *(default)* — loudest, most faithful; can clip when busy.
-  - `average` — never clips, but quieter as more people talk.
-  - `soft_clip` — soft-knee limiter; speech stays unity, loud sums are limited, never clips.
-- **`BRIDGE_JITTER_FRAMES`** — per-source buffer depth (latency ↔ robustness).
-- **`RUST_LOG`** — tracing filter, e.g. `info,bridge=debug`, `trace`.
-- **`BRIDGE_LOG_DIR`** — rolling log files (`bridge.log.YYYY-MM-DD`), console too.
+| Variable | Purpose |
+|---|---|
+| `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_GUILD_ID` | Discord bot + server |
+| `FLUXER_BOT_TOKEN`, `FLUXER_APPLICATION_ID`, `FLUXER_GUILD_ID` | Fluxer bot + server |
+| `FLUXER_GATEWAY_URL` | `wss://gateway.fluxer.app/?v=1&encoding=json` |
+| `BRIDGE_MIX_STRATEGY` | `saturating_sum` (default), `average`, or `soft_clip` |
+| `BRIDGE_JITTER_FRAMES` | per-speaker buffer depth (latency ↔ robustness) |
+| `RUST_LOG`, `BRIDGE_LOG_DIR` | log filter and output directory |
+
+Voice channels are discovered by name, so there are no channel IDs to configure.
+
+### Mixing strategies
+
+- **`saturating_sum`** *(default)* — sum all speakers and clamp at the rails. Loudest
+  and most faithful, but can distort when many people talk at once.
+- **`average`** — divide by the number of speakers. Never clips, but the channel gets
+  quieter as more people join.
+- **`soft_clip`** — a soft-knee limiter. Speech passes at unity level while loud sums
+  are smoothly limited, so it stays loud without ever clipping.
 
 ## Building on Windows
 
-`.cargo/config.toml` sets two things the LiveKit/webrtc build needs on Windows/MSVC:
+The LiveKit crate compiles native WebRTC, which needs three things on Windows/MSVC —
+all handled for you in `.cargo/config.toml`:
 
-1. A **short `target-dir` (`D:/bt`)** — libwebrtc's headers nest past the 260-char
-   `MAX_PATH` limit otherwise (`cl.exe` C1083). Change it to any short path.
-2. **`+crt-static`** — libwebrtc is built against the static CRT; otherwise linking
-   fails with `LNK2038`.
+- **A short build directory** — libwebrtc's headers nest past the 260-character
+  `MAX_PATH` limit, so build artifacts must live near the drive root. Point
+  `target-dir` at any short path.
+- **`+crt-static`** — libwebrtc is built against the static C runtime; without this,
+  linking fails with `LNK2038`.
+- **CMake** — used to build libopus. The config points at the copy bundled with
+  Visual Studio, so no separate install is needed.
 
-On non-Windows, delete the `[build]` section in that file.
+On other platforms, delete the `[build]` section in that file. A clean first build
+takes a few minutes because of WebRTC.
 
-## Layout
+## Limitations
+
+- **One channel pair at a time.** A single bot can occupy only one voice channel per
+  server, so the bridge handles the first populated match and frees up when it
+  empties. Bridging several channels at once would need a separate bot pair per
+  channel (not yet implemented).
+- **Hosted Fluxer is alpha.** Its bot/voice API is undocumented and may change.
+- **Single relayed identity.** Each side is relayed as one participant (the bot), not
+  as individual per-speaker identities.
+
+## Project layout
 
 ```
 crates/
-  bridge-core/    pure, I/O-free: audio frame type, 3 mix strategies, jitter buffer
-  fluxer-gateway/ Discord-compatible gateway client; yields the LiveKit token
-                  (also used for Discord — same wire protocol). examples/spike.rs
-  fluxer-voice/   LiveKit room: publish Discord's mix, subscribe+mix Fluxer speakers
-  discord-voice/  Songbird: connect via ConnectionInfo, receive/mix, play live PCM
-  bridge/         binary: config, logging, wires both gateways+legs, reconnect supervisor
+  bridge-core/    pure, I/O-free audio: frame type, 3 mix strategies, jitter buffer (unit-tested)
+  fluxer-gateway/ Discord-wire-compatible gateway client; obtains the voice server/token
+  fluxer-voice/   LiveKit room: publishes the Discord mix, subscribes to + mixes Fluxer speakers
+  discord-voice/  Songbird: joins Discord voice, receives + mixes, plays the Fluxer mix
+  bridge/         the binary: configuration, logging, the coordinator, and the reconnect supervisor
 ```
 
 ## Testing
@@ -88,3 +143,6 @@ crates/
 ```bash
 cargo test --workspace
 ```
+
+The audio core (`bridge-core`) and the gateway protocol are covered by fast,
+I/O-free unit tests; the voice edges are verified against live services.

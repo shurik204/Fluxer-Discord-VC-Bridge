@@ -99,7 +99,15 @@ impl Mode {
 /// file writer is flushed on exit.
 fn init_logging(log_dir: &str) -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard> {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,bridge=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("info,bridge=debug"))
+        // Silence Songbird's per-packet Opus decode errors regardless of RUST_LOG.
+        // Discord sends packets on phantom/DAVE-E2EE SSRCs that aren't real
+        // speakers (absent from the ssrc→user map); they can't be Opus-decoded and
+        // would otherwise flood the log many times per second. Real audio is
+        // unaffected.
+        .add_directive(
+            "songbird::driver::tasks::udp_rx=off".parse().expect("valid log directive"),
+        );
 
     let file_appender = tracing_appender::rolling::daily(log_dir, "bridge.log");
     let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
@@ -137,7 +145,7 @@ fn preflight(cfg: &Config) {
 
     let missing = cfg.missing_required();
     if missing.is_empty() {
-        tracing::info!("✓ all required fields present — ready to connect (voice edges land next phase)");
+        tracing::info!("✓ all required fields present — connecting");
     } else {
         tracing::warn!(
             count = missing.len(),
