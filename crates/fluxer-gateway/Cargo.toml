@@ -7,6 +7,9 @@ description = "Minimal Discord-wire-compatible gateway client for Fluxer: joins 
 [dependencies]
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
+# Pin a rustls crypto provider: the workspace pulls in both ring and aws-lc-rs,
+# so rustls can't auto-select one — we install ring explicitly at connect time.
+rustls = { version = "0.23", features = ["ring"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

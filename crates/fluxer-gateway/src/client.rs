@@ -111,6 +111,7 @@ pub struct Gateway {
 impl Gateway {
     /// Connect, identify, and start tracking guild voice state.
     pub async fn connect(cfg: GatewayConfig) -> Result<Self> {
+        install_crypto_provider();
         let (ws, _resp) = tokio_tungstenite::connect_async(cfg.url.as_str())
             .await
             .with_context(|| format!("connecting to gateway at {}", cfg.url))?;
@@ -297,6 +298,17 @@ impl Gateway {
         self.outgoing.send(json_msg(payload)).context("gateway writer is gone")?;
         Ok(())
     }
+}
+
+/// Install a process-wide rustls crypto provider exactly once. Required because
+/// the dependency graph enables both `ring` and `aws-lc-rs`, leaving rustls
+/// unable to pick a default on its own (it would panic on first TLS use).
+fn install_crypto_provider() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 fn json_msg<T: Serialize>(value: &T) -> Message {
