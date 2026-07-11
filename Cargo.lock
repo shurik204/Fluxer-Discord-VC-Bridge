@@ -1076,10 +1076,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bridge-core",
+ "dotenvy",
+ "fluxer-gateway",
  "futures-util",
  "livekit",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
