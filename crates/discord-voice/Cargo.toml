@@ -1,0 +1,17 @@
+[package]
+name = "discord-voice"
+version = "0.1.0"
+edition = "2021"
+description = "Discord voice media leg via Songbird: connect, receive/mix PCM, play the mix."
+
+[dependencies]
+bridge-core = { path = "../bridge-core" }
+songbird = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+# flume: Send+Sync channel (std mpsc::Receiver isn't Sync, but MediaSource requires Sync).
+flume = "0.11"
+# symphonia-core: the MediaSource trait RawAdapter is generic over (same 0.5.x songbird uses).
+symphonia-core = "0.5"

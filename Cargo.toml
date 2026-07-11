@@ -8,8 +8,7 @@ members = [
     "crates/bridge",
     "crates/fluxer-gateway",
     "crates/fluxer-voice",
-    # Added in later phases (kept out until their native deps are proven):
-    # "crates/discord-voice",
+    "crates/discord-voice",
 ]
 
 # Dependency versions are pinned once here and referenced from each crate with
@@ -28,6 +27,8 @@ dashmap = "6"
 dotenvy = "0.15"
 tracing-appender = "0.2"
 livekit = "0.7.51"
+songbird = { version = "0.6", default-features = false, features = ["driver", "receive", "rustls", "tungstenite", "gateway"] }
+async-trait = "0.1"
 
 [profile.release]
 lto = "thin"

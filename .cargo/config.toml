@@ -11,6 +11,13 @@
 # (On non-Windows you can delete this [build] section.)
 target-dir = "D:/bt"
 
+[env]
+# Songbird's libopus_sys builds libopus with CMake. CMake ships inside Visual
+# Studio but isn't on PATH; point the build at the bundled one so no separate
+# install is needed. Adjust the path if your VS install differs, or set this to
+# just "cmake" if you have CMake on PATH.
+CMAKE = "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+
 [target.x86_64-pc-windows-msvc]
 # The prebuilt libwebrtc is compiled against the *static* CRT (/MT). Without
 # this, Rust links the *dynamic* CRT (/MD) and the build fails at link time with
