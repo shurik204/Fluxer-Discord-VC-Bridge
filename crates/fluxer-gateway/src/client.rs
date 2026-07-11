@@ -1,31 +1,28 @@
-//! The gateway connection: connect → HELLO → heartbeat + IDENTIFY → dispatch.
+//! The gateway connection.
 //!
-//! Runs two background tasks (a writer that owns the sink, a reader that owns
-//! the stream) plus a heartbeat loop, communicating over channels. Consumers
-//! drive it with [`Gateway::join_voice`] and pull [`GatewayEvent`]s with
-//! [`Gateway::next_event`]. Reconnection/supervision is layered on top later.
+//! Beyond logging in, this now maintains a **live view of each guild's voice
+//! channels and who is in them** (from `GUILD_CREATE` + `VOICE_STATE_UPDATE`), so
+//! a coordinator can discover name-matched channels and their occupancy. It also
+//! offers [`Gateway::join_and_get_server`], which moves the bot into a channel
+//! and resolves once the `VOICE_SERVER_UPDATE` (endpoint + token) arrives.
 
 use crate::protocol::*;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 /// What the gateway needs to connect.
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
-    /// `wss://` gateway URL (Fluxer's; from `FLUXER_GATEWAY_URL`).
     pub url: String,
-    /// Bot token used in IDENTIFY.
     pub token: String,
-    /// Gateway intents bitmask.
     pub intents: u64,
 }
 
@@ -35,54 +32,103 @@ impl GatewayConfig {
     }
 }
 
-/// The LiveKit connection info handed to us via VOICE_SERVER_UPDATE.
+/// The values a media leg needs after a voice join.
 #[derive(Debug, Clone)]
-pub struct VoiceServerInfo {
-    /// LiveKit `wss://` endpoint (may be absent on the first, null, update).
-    pub endpoint: Option<String>,
-    /// LiveKit access JWT.
+pub struct VoiceConnect {
+    /// LiveKit `wss://` URL (Fluxer) or Discord voice endpoint.
+    pub endpoint: String,
+    /// LiveKit JWT (Fluxer) or Discord voice token.
     pub token: String,
-    pub guild_id: Option<String>,
+    /// Voice session id (needed by Discord/Songbird; absent for Fluxer).
+    pub session_id: Option<String>,
+    /// The bot's own user id (from READY).
+    pub user_id: Option<String>,
 }
 
-/// Events surfaced to the consumer.
+/// One guild's voice channels and current occupancy.
+#[derive(Default)]
+struct GuildView {
+    /// voice channel id → channel name.
+    voice_channels: HashMap<String, String>,
+    /// voice channel id → set of user ids currently in it.
+    occupancy: HashMap<String, HashSet<String>>,
+}
+
+impl GuildView {
+    /// Move `user` to `channel` (or out of voice entirely if `None`).
+    fn move_user(&mut self, user: String, channel: Option<String>) {
+        for set in self.occupancy.values_mut() {
+            set.remove(&user);
+        }
+        if let Some(c) = channel {
+            self.occupancy.entry(c).or_default().insert(user);
+        }
+    }
+}
+
+/// A single voice channel and how many humans are in it.
 #[derive(Debug, Clone)]
-pub enum GatewayEvent {
-    /// Session established. `user_id` is the bot's own id (Discord needs it for
-    /// the voice connection); may be absent if READY carried no user object.
-    Ready { session_id: String, user_id: Option<String> },
-    /// Our own voice state changed (carries the voice `session_id`).
-    VoiceState {
-        session_id: Option<String>,
-        guild_id: Option<String>,
-        channel_id: Option<String>,
-    },
-    /// LiveKit endpoint + token to connect the media leg.
-    VoiceServer(VoiceServerInfo),
-    /// Any other dispatch event, by name (useful while reverse-engineering).
-    Dispatch { event: String },
-    /// The socket closed; the consumer should reconnect.
-    Disconnected,
+pub struct ChannelOccupancy {
+    pub id: String,
+    pub name: String,
+    pub humans: usize,
+}
+
+struct Shared {
+    guilds: Mutex<HashMap<String, GuildView>>,
+    bot_user_id: Mutex<Option<String>>,
+    /// The bot's own voice session id, captured after a join.
+    bot_session: Mutex<Option<String>>,
+    /// Set while a `join_and_get_server` awaits its VOICE_SERVER_UPDATE.
+    pending: Mutex<Option<oneshot::Sender<VoiceConnect>>>,
+    /// Fired whenever channels/occupancy change.
+    changed: Notify,
+    /// Fired once the first GUILD_CREATE has been processed.
+    ready: Notify,
+    ready_flag: AtomicBool,
+    closed: AtomicBool,
+    seq: AtomicU64,
+}
+
+impl Shared {
+    fn humans(&self, guild: &str, channel: &str) -> usize {
+        let bot = self.bot_user_id.lock().unwrap().clone();
+        self.guilds
+            .lock()
+            .unwrap()
+            .get(guild)
+            .and_then(|g| g.occupancy.get(channel))
+            .map_or(0, |s| s.iter().filter(|u| Some(u.as_str()) != bot.as_deref()).count())
+    }
 }
 
 /// A live gateway connection.
 pub struct Gateway {
     outgoing: mpsc::UnboundedSender<Message>,
-    events: mpsc::UnboundedReceiver<GatewayEvent>,
+    shared: Arc<Shared>,
 }
 
 impl Gateway {
-    /// Connect, then spawn the reader/writer/heartbeat tasks.
+    /// Connect, identify, and start tracking guild voice state.
     pub async fn connect(cfg: GatewayConfig) -> Result<Self> {
         let (ws, _resp) = tokio_tungstenite::connect_async(cfg.url.as_str())
             .await
-            .with_context(|| format!("connecting to Fluxer gateway at {}", cfg.url))?;
+            .with_context(|| format!("connecting to gateway at {}", cfg.url))?;
         info!(url = %cfg.url, "gateway websocket connected");
 
         let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
-        let (evt_tx, evt_rx) = mpsc::unbounded_channel::<GatewayEvent>();
-        let seq = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(Shared {
+            guilds: Mutex::new(HashMap::new()),
+            bot_user_id: Mutex::new(None),
+            bot_session: Mutex::new(None),
+            pending: Mutex::new(None),
+            changed: Notify::new(),
+            ready: Notify::new(),
+            ready_flag: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+        });
 
         // Writer task: the only place that touches the sink.
         tokio::spawn(async move {
@@ -94,8 +140,9 @@ impl Gateway {
             }
         });
 
-        // Reader task: drives HELLO → heartbeat + IDENTIFY, forwards dispatch.
+        // Reader task: identify, heartbeat, and keep the guild view current.
         let reader_out = out_tx.clone();
+        let reader_shared = shared.clone();
         tokio::spawn(async move {
             let mut heartbeat_started = false;
             while let Some(frame) = stream.next().await {
@@ -106,7 +153,6 @@ impl Gateway {
                         break;
                     }
                 };
-
                 let text = match msg {
                     Message::Text(t) => t.as_str().to_owned(),
                     Message::Binary(b) => match String::from_utf8(b.to_vec()) {
@@ -117,9 +163,8 @@ impl Gateway {
                         warn!(?frame, "gateway closed by server");
                         break;
                     }
-                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+                    _ => continue,
                 };
-
                 let inc: Incoming = match serde_json::from_str(&text) {
                     Ok(i) => i,
                     Err(e) => {
@@ -128,19 +173,17 @@ impl Gateway {
                     }
                 };
                 if let Some(s) = inc.s {
-                    seq.store(s, Ordering::Relaxed);
+                    reader_shared.seq.store(s, Ordering::Relaxed);
                 }
 
                 match inc.op {
                     opcode::HELLO => {
-                        let interval = parse::<Hello>(&inc.d)
-                            .map(|h| h.heartbeat_interval)
-                            .unwrap_or(30_000);
+                        let interval =
+                            parse::<Hello>(&inc.d).map(|h| h.heartbeat_interval).unwrap_or(30_000);
                         if !heartbeat_started {
-                            spawn_heartbeat(reader_out.clone(), seq.clone(), interval);
+                            spawn_heartbeat(reader_out.clone(), reader_shared.clone(), interval);
                             heartbeat_started = true;
                         }
-                        // IDENTIFY right after HELLO.
                         let id = Outgoing {
                             op: opcode::IDENTIFY,
                             d: Identify {
@@ -150,66 +193,104 @@ impl Gateway {
                             },
                         };
                         let _ = reader_out.send(json_msg(&id));
-                        debug!(heartbeat_ms = interval, "HELLO received; identified");
                     }
                     opcode::HEARTBEAT => {
-                        // Server asked for an immediate heartbeat.
                         let _ = reader_out.send(json_msg(&Outgoing {
                             op: opcode::HEARTBEAT,
-                            d: seq_value(&seq),
+                            d: seq_value(&reader_shared.seq),
                         }));
                     }
-                    opcode::HEARTBEAT_ACK => debug!("heartbeat ack"),
+                    opcode::HEARTBEAT_ACK => {}
                     opcode::RECONNECT | opcode::INVALID_SESSION => {
                         warn!(op = inc.op, "gateway requested reconnect");
                         break;
                     }
-                    opcode::DISPATCH => dispatch(&inc, &evt_tx),
-                    other => debug!(op = other, "unhandled opcode"),
+                    opcode::DISPATCH => dispatch(&inc, &reader_shared),
+                    _ => {}
                 }
             }
-            let _ = evt_tx.send(GatewayEvent::Disconnected);
+            reader_shared.closed.store(true, Ordering::Release);
+            reader_shared.changed.notify_waiters();
+            reader_shared.ready.notify_waiters();
         });
 
-        Ok(Self { outgoing: out_tx, events: evt_rx })
+        Ok(Self { outgoing: out_tx, shared })
     }
 
-    /// Ask the gateway to move our bot into `channel_id`. The LiveKit token then
-    /// arrives asynchronously as a [`GatewayEvent::VoiceServer`].
-    pub fn join_voice(
-        &self,
-        guild_id: &str,
-        channel_id: &str,
-        self_mute: bool,
-        self_deaf: bool,
-    ) -> Result<()> {
+    /// Await until the first guild snapshot has arrived (channels are known).
+    pub async fn wait_ready(&self) {
+        loop {
+            let notified = self.shared.ready.notified();
+            if self.shared.ready_flag.load(Ordering::Acquire) || self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Await the next channel/occupancy change (or a close).
+    pub async fn changed(&self) {
+        self.shared.changed.notified().await;
+    }
+
+    /// Whether the connection has dropped.
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+
+    /// The bot's own user id, once READY has been seen.
+    pub fn bot_user_id(&self) -> Option<String> {
+        self.shared.bot_user_id.lock().unwrap().clone()
+    }
+
+    /// Snapshot of a guild's voice channels with per-channel human counts.
+    pub fn voice_channels(&self, guild: &str) -> Vec<ChannelOccupancy> {
+        let names: Vec<(String, String)> = {
+            let guilds = self.shared.guilds.lock().unwrap();
+            match guilds.get(guild) {
+                Some(g) => g.voice_channels.iter().map(|(id, n)| (id.clone(), n.clone())).collect(),
+                None => return Vec::new(),
+            }
+        };
+        names
+            .into_iter()
+            .map(|(id, name)| {
+                let humans = self.shared.humans(guild, &id);
+                ChannelOccupancy { id, name, humans }
+            })
+            .collect()
+    }
+
+    /// Move the bot into `channel` and resolve once its voice server arrives.
+    pub async fn join_and_get_server(&self, guild: &str, channel: &str) -> Result<VoiceConnect> {
+        let (tx, rx) = oneshot::channel();
+        *self.shared.pending.lock().unwrap() = Some(tx);
         self.send(&Outgoing {
             op: opcode::VOICE_STATE_UPDATE,
             d: VoiceStateUpdate {
-                guild_id: guild_id.to_owned(),
-                channel_id: Some(channel_id.to_owned()),
-                self_mute,
-                self_deaf,
+                guild_id: guild.to_owned(),
+                channel_id: Some(channel.to_owned()),
+                self_mute: false,
+                self_deaf: false,
             },
-        })
+        })?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .context("timed out waiting for VOICE_SERVER_UPDATE")?
+            .context("gateway closed before the voice server arrived")
     }
 
-    /// Disconnect the bot from voice in `guild_id`.
-    pub fn leave_voice(&self, guild_id: &str) -> Result<()> {
+    /// Disconnect the bot from voice in `guild`.
+    pub fn leave_voice(&self, guild: &str) -> Result<()> {
         self.send(&Outgoing {
             op: opcode::VOICE_STATE_UPDATE,
             d: VoiceStateUpdate {
-                guild_id: guild_id.to_owned(),
+                guild_id: guild.to_owned(),
                 channel_id: None,
                 self_mute: false,
                 self_deaf: false,
             },
         })
-    }
-
-    /// Await the next gateway event, or `None` once the connection is gone.
-    pub async fn next_event(&mut self) -> Option<GatewayEvent> {
-        self.events.recv().await
     }
 
     fn send<T: Serialize>(&self, payload: &T) -> Result<()> {
@@ -218,17 +299,14 @@ impl Gateway {
     }
 }
 
-/// Serialize to a text WebSocket frame. Our own types never fail to serialize.
 fn json_msg<T: Serialize>(value: &T) -> Message {
     Message::text(serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string()))
 }
 
-/// Deserialize an optional dispatch payload, returning `None` on any mismatch.
 fn parse<T: serde::de::DeserializeOwned>(d: &Option<serde_json::Value>) -> Option<T> {
     d.as_ref().and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
-/// Heartbeat `d` is the last sequence number, or null if none seen yet.
 fn seq_value(seq: &AtomicU64) -> Option<u64> {
     match seq.load(Ordering::Relaxed) {
         0 => None,
@@ -236,54 +314,87 @@ fn seq_value(seq: &AtomicU64) -> Option<u64> {
     }
 }
 
-/// Send a heartbeat every `interval_ms` until the writer channel closes.
-fn spawn_heartbeat(out: mpsc::UnboundedSender<Message>, seq: Arc<AtomicU64>, interval_ms: u64) {
+fn spawn_heartbeat(out: mpsc::UnboundedSender<Message>, shared: Arc<Shared>, interval_ms: u64) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(1_000)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let hb = Outgoing { op: opcode::HEARTBEAT, d: seq_value(&seq) };
+            let hb = Outgoing { op: opcode::HEARTBEAT, d: seq_value(&shared.seq) };
             if out.send(json_msg(&hb)).is_err() {
-                break; // writer gone → connection over
+                break;
             }
         }
     });
 }
 
-/// Turn a DISPATCH frame into a typed [`GatewayEvent`].
-fn dispatch(inc: &Incoming, evt: &mpsc::UnboundedSender<GatewayEvent>) {
+/// Apply a DISPATCH frame to the shared guild view.
+fn dispatch(inc: &Incoming, shared: &Shared) {
     match inc.t.as_deref().unwrap_or_default() {
         "READY" => {
             if let Some(r) = parse::<Ready>(&inc.d) {
-                let _ = evt.send(GatewayEvent::Ready {
-                    session_id: r.session_id,
-                    user_id: r.user.map(|u| u.id),
-                });
+                *shared.bot_user_id.lock().unwrap() = r.user.map(|u| u.id);
+                debug!("gateway READY");
+            }
+        }
+        "GUILD_CREATE" => {
+            if let Some(gc) = parse::<GuildCreate>(&inc.d) {
+                let mut view = GuildView::default();
+                for ch in &gc.channels {
+                    if ch.is_voice() {
+                        if let Some(name) = &ch.name {
+                            view.voice_channels.insert(ch.id.clone(), name.clone());
+                        }
+                    }
+                }
+                for vs in &gc.voice_states {
+                    if let (Some(user), Some(channel)) = (&vs.user_id, &vs.channel_id) {
+                        view.occupancy.entry(channel.clone()).or_default().insert(user.clone());
+                    }
+                }
+                let voice = view.voice_channels.len();
+                shared.guilds.lock().unwrap().insert(gc.id.clone(), view);
+                info!(guild = %gc.id, voice_channels = voice, "guild snapshot received");
+                shared.ready_flag.store(true, Ordering::Release);
+                shared.ready.notify_waiters();
+                shared.changed.notify_waiters();
             }
         }
         "VOICE_STATE_UPDATE" => {
             if let Some(v) = parse::<VoiceStateEvent>(&inc.d) {
-                let _ = evt.send(GatewayEvent::VoiceState {
-                    session_id: v.session_id,
-                    guild_id: v.guild_id,
-                    channel_id: v.channel_id,
-                });
+                // The bot's own state carries the voice session id we need.
+                let is_self = v.user_id.as_deref() == shared.bot_user_id.lock().unwrap().as_deref();
+                if is_self {
+                    if let Some(sid) = &v.session_id {
+                        *shared.bot_session.lock().unwrap() = Some(sid.clone());
+                    }
+                }
+                if let (Some(guild), Some(user)) = (&v.guild_id, &v.user_id) {
+                    shared
+                        .guilds
+                        .lock()
+                        .unwrap()
+                        .entry(guild.clone())
+                        .or_default()
+                        .move_user(user.clone(), v.channel_id.clone());
+                }
+                shared.changed.notify_waiters();
             }
         }
         "VOICE_SERVER_UPDATE" => {
             if let Some(v) = parse::<VoiceServerUpdate>(&inc.d) {
-                let _ = evt.send(GatewayEvent::VoiceServer(VoiceServerInfo {
-                    endpoint: v.endpoint,
-                    token: v.token,
-                    guild_id: v.guild_id,
-                }));
-            } else {
-                warn!(raw = ?inc.d, "VOICE_SERVER_UPDATE did not match expected shape");
+                if let Some(endpoint) = v.endpoint {
+                    if let Some(tx) = shared.pending.lock().unwrap().take() {
+                        let _ = tx.send(VoiceConnect {
+                            endpoint,
+                            token: v.token,
+                            session_id: shared.bot_session.lock().unwrap().clone(),
+                            user_id: shared.bot_user_id.lock().unwrap().clone(),
+                        });
+                    }
+                }
             }
         }
-        other => {
-            let _ = evt.send(GatewayEvent::Dispatch { event: other.to_owned() });
-        }
+        _ => {}
     }
 }

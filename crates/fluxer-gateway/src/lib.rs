@@ -7,19 +7,18 @@
 //!
 //! ```no_run
 //! # async fn demo() -> anyhow::Result<()> {
-//! use fluxer_gateway::{Gateway, GatewayConfig, GatewayEvent};
-//! let mut gw = Gateway::connect(GatewayConfig::new("wss://gateway.fluxer.app", "TOKEN")).await?;
-//! gw.join_voice("guild_id", "channel_id", false, false)?;
-//! while let Some(ev) = gw.next_event().await {
-//!     if let GatewayEvent::VoiceServer(info) = ev {
-//!         println!("LiveKit endpoint = {:?}", info.endpoint);
-//!         break;
-//!     }
+//! use fluxer_gateway::{Gateway, GatewayConfig};
+//! let gw = Gateway::connect(GatewayConfig::new("wss://gateway.fluxer.app", "TOKEN")).await?;
+//! gw.wait_ready().await; // channels are now known
+//! for ch in gw.voice_channels("guild_id") {
+//!     println!("{} has {} humans", ch.name, ch.humans);
 //! }
+//! let voice = gw.join_and_get_server("guild_id", "channel_id").await?;
+//! println!("LiveKit endpoint = {}", voice.endpoint);
 //! # Ok(()) }
 //! ```
 
 mod client;
 pub mod protocol;
 
-pub use client::{Gateway, GatewayConfig, GatewayEvent, VoiceServerInfo};
+pub use client::{ChannelOccupancy, Gateway, GatewayConfig, VoiceConnect};

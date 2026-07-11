@@ -5,27 +5,22 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 
 use crate::config::Config;
-use crate::wiring::Session;
 
-/// Run the bridge forever, reconnecting whenever a session ends or fails.
+/// Run the coordinator forever, reconnecting whenever the gateways drop.
 pub async fn run(cfg: &Config) {
     let mut attempt: u32 = 0;
     loop {
-        match Session::connect(cfg).await {
-            Ok(session) => {
-                attempt = 0; // a successful connect resets the backoff
-                if let Err(e) = session.run().await {
-                    error!(error = %e, "bridge session ended with error");
-                } else {
-                    warn!("bridge session ended");
-                }
+        match crate::coordinator::run(cfg).await {
+            Ok(()) => {
+                attempt = 0; // a clean exit resets the backoff
+                warn!("coordinator exited");
             }
-            Err(e) => error!(error = %e, "failed to establish bridge session"),
+            Err(e) => error!(error = %e, "coordinator failed"),
         }
 
         attempt += 1;
         let wait = backoff(attempt);
-        warn!(attempt, wait_secs = wait.as_secs(), "reconnecting after backoff");
+        warn!(attempt, wait_secs = wait.as_secs(), "reconnecting gateways after backoff");
         tokio::time::sleep(wait).await;
     }
 }

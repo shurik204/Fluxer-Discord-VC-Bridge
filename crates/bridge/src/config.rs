@@ -55,7 +55,9 @@ impl Config {
             Field::new("DISCORD_CLIENT_ID", false, false),
             Field::new("DISCORD_CLIENT_SECRET", true, false),
             Field::new("DISCORD_GUILD_ID", false, true),
-            Field::new("DISCORD_VOICE_CHANNEL_ID", false, true),
+            // Voice channels are auto-discovered by name; this is only used by
+            // the fluxer-gateway spike example, so it's optional here.
+            Field::new("DISCORD_VOICE_CHANNEL_ID", false, false),
             // ── Fluxer ───────────────────────────────────────────────────────
             Field::new("FLUXER_BOT_TOKEN", true, true),
             Field::new("FLUXER_APPLICATION_ID", false, false),
@@ -64,7 +66,8 @@ impl Config {
             Field::new("FLUXER_CLIENT_SECRET", true, false),
             Field::new("FLUXER_GATEWAY_URL", false, true),
             Field::new("FLUXER_GUILD_ID", false, true),
-            Field::new("FLUXER_VOICE_CHANNEL_ID", false, true),
+            // Auto-discovered by name; only the spike example reads this.
+            Field::new("FLUXER_VOICE_CHANNEL_ID", false, false),
         ];
 
         let mix_strategy_raw = opt("BRIDGE_MIX_STRATEGY");

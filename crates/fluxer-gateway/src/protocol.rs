@@ -118,6 +118,43 @@ pub struct VoiceStateEvent {
     pub user_id: Option<String>,
 }
 
+/// GUILD_CREATE dispatch — the initial snapshot of a guild: its channels and
+/// who is currently in each voice channel.
+#[derive(Debug, Deserialize)]
+pub struct GuildCreate {
+    pub id: String,
+    #[serde(default)]
+    pub channels: Vec<GuildChannel>,
+    #[serde(default)]
+    pub voice_states: Vec<VoiceStateEntry>,
+}
+
+/// A channel inside a guild. We only care about voice channels and their names.
+#[derive(Debug, Deserialize)]
+pub struct GuildChannel {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+}
+
+impl GuildChannel {
+    /// Discord channel types: 2 = guild voice, 13 = stage voice.
+    pub fn is_voice(&self) -> bool {
+        self.kind == 2 || self.kind == 13
+    }
+}
+
+/// One entry of `GUILD_CREATE.voice_states`: a user currently in a voice channel.
+#[derive(Debug, Deserialize)]
+pub struct VoiceStateEntry {
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+}
+
 /// VOICE_SERVER_UPDATE dispatch — the prize: a LiveKit `endpoint` + `token`.
 #[derive(Debug, Deserialize)]
 pub struct VoiceServerUpdate {

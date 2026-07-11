@@ -7,6 +7,7 @@
 //! they are pending.
 
 mod config;
+mod coordinator;
 mod supervisor;
 mod wiring;
 

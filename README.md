@@ -1,8 +1,16 @@
 # Voice Bridge — Discord ⇆ Fluxer
 
-One Rust binary that relays **live voice both directions** between a Discord voice
-channel and a [Fluxer](https://fluxer.app) voice channel. It joins each side as a
-bot, mixes every speaker on one side, and republishes that mix to the other.
+One Rust binary that relays **live voice both directions** between a Discord and a
+[Fluxer](https://fluxer.app) server. It joins each side as a bot, mixes every
+speaker on one side, and republishes that mix to the other.
+
+**Channels are auto-discovered by name.** The bot watches the voice channels in
+both servers and, whenever a channel **name exists on both sides with people in
+both**, it joins both and bridges them — then leaves when a side empties. Matching
+is case-insensitive and whitespace-trimmed. Because a bot can only be in one voice
+channel per server at a time, **one pair is bridged at a time** (first match wins;
+it frees up when that pair empties). You configure the two *servers* (guild IDs),
+not the channels.
 
 Both stacks carry 48 kHz Opus and their Rust SDKs expose decoded PCM
 ([Songbird](https://crates.io/crates/songbird) for Discord, the
