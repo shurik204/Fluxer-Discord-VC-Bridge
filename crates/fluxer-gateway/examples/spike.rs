@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
     let mut joined = false;
     while let Some(ev) = gw.next_event().await {
         match ev {
-            GatewayEvent::Ready { session_id } => {
+            GatewayEvent::Ready { session_id, .. } => {
                 println!("READY (session {session_id}); requesting voice join…");
                 gw.join_voice(&guild, &channel, false, false)?;
                 joined = true;

@@ -90,10 +90,19 @@ pub struct Hello {
     pub heartbeat_interval: u64,
 }
 
-/// READY dispatch — carries the gateway session id.
+/// READY dispatch — carries the gateway session id and the bot's own user.
 #[derive(Debug, Deserialize)]
 pub struct Ready {
     pub session_id: String,
+    #[serde(default)]
+    pub user: Option<ReadyUser>,
+}
+
+/// The `user` object inside READY; we only need the bot's id (for Discord's
+/// voice `ConnectionInfo`).
+#[derive(Debug, Deserialize)]
+pub struct ReadyUser {
+    pub id: String,
 }
 
 /// VOICE_STATE_UPDATE dispatch — our own state, carrying `session_id`.

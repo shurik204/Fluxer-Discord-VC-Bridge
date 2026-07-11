@@ -48,8 +48,9 @@ pub struct VoiceServerInfo {
 /// Events surfaced to the consumer.
 #[derive(Debug, Clone)]
 pub enum GatewayEvent {
-    /// Session established.
-    Ready { session_id: String },
+    /// Session established. `user_id` is the bot's own id (Discord needs it for
+    /// the voice connection); may be absent if READY carried no user object.
+    Ready { session_id: String, user_id: Option<String> },
     /// Our own voice state changed (carries the voice `session_id`).
     VoiceState {
         session_id: Option<String>,
@@ -255,7 +256,10 @@ fn dispatch(inc: &Incoming, evt: &mpsc::UnboundedSender<GatewayEvent>) {
     match inc.t.as_deref().unwrap_or_default() {
         "READY" => {
             if let Some(r) = parse::<Ready>(&inc.d) {
-                let _ = evt.send(GatewayEvent::Ready { session_id: r.session_id });
+                let _ = evt.send(GatewayEvent::Ready {
+                    session_id: r.session_id,
+                    user_id: r.user.map(|u| u.id),
+                });
             }
         }
         "VOICE_STATE_UPDATE" => {

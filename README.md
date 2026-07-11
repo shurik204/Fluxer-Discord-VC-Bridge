@@ -14,9 +14,16 @@ LiveKit), so the bridge just **mixes PCM** in the middle — each SDK does its o
 | Component | State |
 |-----------|-------|
 | `bridge-core` — audio types, 3 mixers, jitter buffer | ✅ built + unit-tested |
-| `bridge` — config, logging, preflight | ✅ runnable |
-| LiveKit builds on Windows (MAX_PATH + static CRT solved) | ✅ verified |
-| `discord-voice` / `fluxer-voice` edges | ⏳ next (Phase 0 spike needs real credentials) |
+| `fluxer-gateway` — Discord-compatible gateway → LiveKit token | ✅ built + unit-tested |
+| `fluxer-voice` — LiveKit room: publish + subscribe/mix PCM | ✅ builds |
+| `discord-voice` — Songbird: connect, receive/mix, play PCM | ✅ builds |
+| `bridge` — config, logging, both gateways wired, supervisor | ✅ builds + runs |
+| Native builds on Windows (MAX_PATH, static CRT, CMake) | ✅ solved in `.cargo/config.toml` |
+| **Live audio verification** | ⏳ needs your Discord + Fluxer credentials |
+
+Feature-complete and builds end-to-end. What remains is running it against real
+bots — start with the Phase-0 spike (`cargo run -p fluxer-gateway --example spike`)
+to confirm Fluxer's voice token, then `.\run.ps1`.
 
 ## Quick start
 
@@ -60,10 +67,12 @@ On non-Windows, delete the `[build]` section in that file.
 
 ```
 crates/
-  bridge-core/   pure, I/O-free: audio frame type, 3 mix strategies, jitter buffer
-  bridge/        binary: config, logging, preflight, (later) the wired voice edges
-  discord-voice/ (next) Songbird: join VC, receive PCM, play the mix
-  fluxer-voice/  (next) Fluxer gateway + LiveKit room: token handshake, publish/subscribe
+  bridge-core/    pure, I/O-free: audio frame type, 3 mix strategies, jitter buffer
+  fluxer-gateway/ Discord-compatible gateway client; yields the LiveKit token
+                  (also used for Discord — same wire protocol). examples/spike.rs
+  fluxer-voice/   LiveKit room: publish Discord's mix, subscribe+mix Fluxer speakers
+  discord-voice/  Songbird: connect via ConnectionInfo, receive/mix, play live PCM
+  bridge/         binary: config, logging, wires both gateways+legs, reconnect supervisor
 ```
 
 ## Testing

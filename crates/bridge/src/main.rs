@@ -7,11 +7,14 @@
 //! they are pending.
 
 mod config;
+mod supervisor;
+mod wiring;
 
 use config::Config;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     // Load .env if present; ignore "not found" so env-only setups still work.
     let _ = dotenvy::dotenv();
 
@@ -19,12 +22,24 @@ fn main() -> anyhow::Result<()> {
     let _log_guard = init_logging(&cfg.log_dir)?;
 
     match Mode::from_args() {
-        Mode::Preflight => preflight(&cfg),
+        Mode::Check => preflight(&cfg),
+        Mode::Run => {
+            preflight(&cfg);
+            let missing = cfg.missing_required();
+            if !missing.is_empty() {
+                tracing::error!(?missing, "cannot start: required config missing — fill in .env");
+                return Ok(());
+            }
+            supervisor::announce();
+            // Run until Ctrl-C; the supervisor otherwise reconnects forever.
+            tokio::select! {
+                _ = supervisor::run(&cfg) => {}
+                _ = tokio::signal::ctrl_c() => tracing::info!("shutdown requested; exiting"),
+            }
+        }
         Mode::SelfTest => {
             preflight(&cfg);
-            tracing::warn!(
-                "--selftest is not wired yet: the Discord/Fluxer voice edges arrive in a later phase"
-            );
+            tracing::warn!("--selftest (test-tone injection) is not implemented yet");
         }
         Mode::Help => print_help(),
     }
@@ -32,7 +47,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 enum Mode {
-    Preflight,
+    /// Connect and bridge (default).
+    Run,
+    /// Preflight only — check .env and exit.
+    Check,
     SelfTest,
     Help,
 }
@@ -40,9 +58,10 @@ enum Mode {
 impl Mode {
     fn from_args() -> Self {
         match std::env::args().nth(1).as_deref() {
+            Some("--check") => Mode::Check,
             Some("--selftest") => Mode::SelfTest,
             Some("-h") | Some("--help") => Mode::Help,
-            _ => Mode::Preflight,
+            _ => Mode::Run,
         }
     }
 }
@@ -103,7 +122,8 @@ fn preflight(cfg: &Config) {
 fn print_help() {
     println!(
         "bridge — Discord ⇆ Fluxer voice bridge\n\n\
-         USAGE:\n  bridge            Run preflight (checks .env credentials)\n  \
+         USAGE:\n  bridge            Connect and bridge voice (default); reconnects on drop\n  \
+         bridge --check    Preflight only: check .env credentials and exit\n  \
          bridge --selftest Preflight + (later) play a test tone into both sides\n  \
          bridge --help     Show this help\n\n\
          Configuration is read from .env (copy .env.example). See README.md."

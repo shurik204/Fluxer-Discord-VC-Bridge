@@ -82,6 +82,11 @@ impl Config {
         Self { fields, mix_strategy, mix_strategy_raw, jitter_frames, log_dir }
     }
 
+    /// Look up a field's value by env key (used by the wiring).
+    pub fn value(&self, key: &str) -> Option<String> {
+        self.fields.iter().find(|f| f.key == key).and_then(|f| f.value.clone())
+    }
+
     /// Required fields that are still unset — empty means "ready to connect".
     pub fn missing_required(&self) -> Vec<&'static str> {
         self.fields

@@ -175,7 +175,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bridge-core",
+ "discord-voice",
  "dotenvy",
+ "fluxer-gateway",
+ "fluxer-voice",
  "tokio",
  "tracing",
  "tracing-appender",
