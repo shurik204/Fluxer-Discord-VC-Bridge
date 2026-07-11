@@ -1,0 +1,125 @@
+# Per-User Bot Pool + Adaptive Identity — Design
+
+## Context
+
+Today the bridge relays each side of a channel as **one mixed bot** ("the Bridge
+bot"). We want two things:
+
+1. **Dynamic bot pool** — bridge several name-matched channels at once (e.g. `test`
+   and `tango`), sized by however many bot-token pairs are in `.env`.
+2. **Per-user identity** — instead of one faceless bot, each remote speaker appears
+   as *themselves* (name, and avatar where possible) on the other side.
+
+The user chose the **per-user bots** model (not "solo-skin" or "active-speaker
+skin"), a **dynamic pool from `.env`**, and a **shared mixed fallback** when the pool
+is exhausted. Identity is **names-first**; avatars are **best-effort** (see
+constraints).
+
+## Topology
+
+Receiving is centralized; publishing/attribution is fanned out.
+
+- **Primary Discord bot** — joins the Discord channel, **receives all** Discord
+  audio (per-SSRC via Songbird `VoiceTick`), and **plays the mixed overflow** of
+  Fluxer speakers who didn't get a dedicated bot.
+- **Primary Fluxer bot** — joins the Fluxer (LiveKit) room, **receives all** Fluxer
+  audio (per-participant via `NativeAudioStream`), and **publishes the mixed
+  overflow** of Discord speakers.
+- **Discord pool bots** — each joins the Discord channel, nicknamed after one Fluxer
+  speaker, **playing only that person's** audio.
+- **Fluxer pool bots** — each joins the Fluxer room, named after one Discord speaker,
+  **publishing only that person's** audio.
+
+Audio moves **in-process** (channels) from the primary receivers to the pool
+publishers — no extra network hops. `bridge-core` already separates sources
+(per-SSRC / per-participant) *before* the mixer, so the split is largely in place.
+
+```
+Discord speakers ─▶ Primary Discord bot (recv, per-SSRC)
+                       ├─ Alice → Fluxer pool bot "Alice"  → publish into Fluxer
+                       ├─ Bob   → Fluxer pool bot "Bob"    → publish into Fluxer
+                       └─ overflow (mixed) → Primary Fluxer bot → publish into Fluxer
+
+Fluxer speakers  ─▶ Primary Fluxer bot (recv, per-participant)
+                       ├─ Charlie → Discord pool bot "Charlie" → play into Discord
+                       └─ overflow (mixed) → Primary Discord bot → play into Discord
+```
+
+## Assignment (registry)
+
+Per bridged channel, a registry maps **remote user id → assigned pool bot**:
+
+- A user "activates" when they start speaking (Discord: `SpeakingStateUpdate` maps
+  SSRC→user_id; Fluxer: participant present). On activation, claim a free pool bot,
+  set its name to the user's, and route that user's audio to it.
+- A user "deactivates" when they leave the channel (or go silent past a timeout).
+  Release the bot back to the pool after a short linger (avoid thrashing on brief
+  pauses).
+- If no free bot: route the user's audio to the **mixed fallback** (primary bot).
+
+Names/avatars come from: Discord — SSRC→user_id then guild member (name + avatar
+hash); Fluxer — the LiveKit identity `user_<id>_<name>` embeds the name.
+
+## Configuration (`.env`)
+
+Keep the existing primary bot vars. Add numbered pool pairs, read until a gap:
+
+```
+# Discord pool bots (represent Fluxer users inside Discord)
+DISCORD_POOL_TOKEN_1= / DISCORD_POOL_APP_ID_1=
+DISCORD_POOL_TOKEN_2= / DISCORD_POOL_APP_ID_2=
+# Fluxer pool bots (represent Discord users inside Fluxer)
+FLUXER_POOL_TOKEN_1= / FLUXER_POOL_APP_ID_1=
+...
+```
+
+Pool size = number of pairs present. With multiple channels (Step 2) the pool is
+shared across channels.
+
+## Constraints (design around these)
+
+- **Bot-count scaling** — one bot account per concurrent attributed speaker, per
+  direction, per channel. A busy `test`+`tango` can need 10–20+ accounts per
+  platform. The pool caps concurrent attribution; overflow → mixed fallback.
+- **Avatars** — a Discord bot avatar is **global**, rate-limited to ~2 changes/hour;
+  a pool bot cannot re-skin per assignment. Avatars only work on **stable** (long-
+  lived) assignments. Fluxer avatar is likely account-bound. → **names are the
+  reliable identity; avatars are Step 3, best-effort.**
+- **Name-setting APIs** — Fluxer: `LocalParticipant::set_name()` (confirmed exists;
+  Fluxer client display TBD). Discord: `PATCH /guilds/{guild}/members/@me {nick}`
+  (REST, rate-limited but fine on assignment). Needs a small REST client for the
+  Discord pool bots.
+- **Connections** — each pool bot is its own gateway + voice/room connection. N pool
+  bots = N extra connections per platform. Fine for small N.
+
+## Phased plan
+
+- **Step 1 — Per-user fan-out + names, ONE channel, mixed fallback.**
+  - 1a. Config: parse pool token pairs.
+  - 1b. Fluxer publisher-bot abstraction: connect an extra Fluxer bot to the room,
+        `set_name`, publish one supplied user's audio. Route one Discord speaker to
+        it end-to-end.
+  - 1c. Discord player-bot abstraction: connect an extra Discord bot to the channel,
+        set nickname (REST), play one supplied user's audio. Route one Fluxer speaker.
+  - 1d. Registry + assignment/release + mixed-fallback wiring for the whole channel.
+- **Step 2 — Multi-channel scheduler** sharing the pool across `test`+`tango`.
+- **Step 3 — Avatars, best-effort** on stable assignments (Discord global avatar via
+  REST within rate limits; Fluxer per capability).
+
+## Risks / open items
+
+- Does the **Fluxer client actually display** a LiveKit participant's `set_name`? If
+  not, we may need `set_metadata`/`set_attributes` or a Fluxer-specific field —
+  confirm live early in Step 1b.
+- Getting each **Fluxer pool bot its own LiveKit token** requires each to run the
+  gateway `VOICE_STATE_UPDATE → VOICE_SERVER_UPDATE` handshake as its own account.
+- **Provisioning** many bot accounts is manual and tedious; the pool degrades
+  gracefully (mixed fallback) so a small pool still works.
+
+## Verification
+
+- Step 1: with 1 Discord pool bot + 1 Fluxer pool bot, one speaker per side appears
+  as a **named** bot on the other side, audio routed individually; a second speaker
+  falls back to the mixed bot. Confirm names render in both clients.
+- Regression: `cargo test --workspace` stays green; the single-bot mixed path still
+  works when no pool bots are configured.
