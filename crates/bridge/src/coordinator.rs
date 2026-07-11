@@ -178,6 +178,16 @@ async fn bridge_pair(
         }
         let d_humans = humans_in(discord_gw, d_guild, &pair.discord_channel);
         let f_humans = humans_in(fluxer_gw, f_guild, &pair.fluxer_channel);
+        // Diagnostic: show exactly who is counted on each side, and each bot id.
+        info!(
+            d_humans,
+            f_humans,
+            discord_bot = ?discord_gw.bot_user_id(),
+            discord_occupants = ?discord_gw.channel_occupants(d_guild, &pair.discord_channel),
+            fluxer_bot = ?fluxer_gw.bot_user_id(),
+            fluxer_occupants = ?fluxer_gw.channel_occupants(f_guild, &pair.fluxer_channel),
+            "occupancy check"
+        );
         if d_humans == 0 || f_humans == 0 {
             info!(d_humans, f_humans, "a side emptied — ending bridge");
             break Ok(());

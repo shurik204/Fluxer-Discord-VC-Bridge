@@ -267,6 +267,18 @@ impl Gateway {
             .collect()
     }
 
+    /// Raw user ids currently in a voice channel (includes the bot). For diagnostics.
+    pub fn channel_occupants(&self, guild: &str, channel: &str) -> Vec<String> {
+        self.shared
+            .guilds
+            .lock()
+            .unwrap()
+            .get(guild)
+            .and_then(|g| g.occupancy.get(channel))
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Move the bot into `channel` and resolve once its voice server arrives.
     pub async fn join_and_get_server(&self, guild: &str, channel: &str) -> Result<VoiceConnect> {
         let (tx, rx) = oneshot::channel();

@@ -15,3 +15,8 @@ async-trait = { workspace = true }
 flume = "0.11"
 # symphonia-core: the MediaSource trait RawAdapter is generic over (same 0.5.x songbird uses).
 symphonia-core = "0.5"
+# Enable symphonia's PCM decoder via feature unification: Songbird pulls symphonia
+# with default-features=false (no codecs), so its RawAdapter (CODEC_TYPE_PCM_F32LE)
+# input can't be decoded ("no compatible track found"). Turning on `pcm` here
+# registers the decoder in Songbird's shared codec registry.
+symphonia = { version = "0.5", default-features = false, features = ["pcm"] }
