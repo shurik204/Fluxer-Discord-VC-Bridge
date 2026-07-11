@@ -85,10 +85,18 @@ shared across channels.
   a pool bot cannot re-skin per assignment. Avatars only work on **stable** (long-
   lived) assignments. Fluxer avatar is likely account-bound. → **names are the
   reliable identity; avatars are Step 3, best-effort.**
-- **Name-setting APIs** — Fluxer: `LocalParticipant::set_name()` (confirmed exists;
-  Fluxer client display TBD). Discord: `PATCH /guilds/{guild}/members/@me {nick}`
-  (REST, rate-limited but fine on assignment). Needs a small REST client for the
-  Discord pool bots.
+- **Name-setting = REST guild nicknames (CONFIRMED).** LiveKit `set_name`/
+  `set_metadata`/`set_attributes` are **blocked** by Fluxer (token lacks
+  `canUpdateOwnMetadata`; all three send the same request). But both platforms
+  render voice names from **guild-member data**, so we set the bot's **nickname**
+  over REST — symmetric on both sides:
+  - Fluxer: `PATCH https://api.fluxer.app/v1/guilds/{guild}/members/{bot_id}` body
+    `{"nick": name}`, header `Authorization: Bot {token}`. **Verified live** (HTTP
+    200 + the name showed in the Fluxer voice channel).
+  - Discord: `PATCH https://discord.com/api/v10/guilds/{guild}/members/@me` body
+    `{"nick": name}`, header `Authorization: Bot {token}`.
+  Rate-limited but per-assignment (not per-frame), so fine. Needs a small REST
+  client (`reqwest`).
 - **Connections** — each pool bot is its own gateway + voice/room connection. N pool
   bots = N extra connections per platform. Fine for small N.
 

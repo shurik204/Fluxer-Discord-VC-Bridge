@@ -98,4 +98,36 @@ impl Config {
             .map(|f| f.key)
             .collect()
     }
+
+    /// Discord pool bots (represent Fluxer users inside Discord, per-user identity).
+    pub fn discord_pool(&self) -> Vec<PoolBot> {
+        read_pool("DISCORD_POOL")
+    }
+
+    /// Fluxer pool bots (represent Discord users inside Fluxer).
+    pub fn fluxer_pool(&self) -> Vec<PoolBot> {
+        read_pool("FLUXER_POOL")
+    }
+}
+
+/// One pool bot's credentials.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // fields consumed when the registry is wired in (next increment)
+pub struct PoolBot {
+    pub token: String,
+    /// The bot's own user id (== application id); needed for the nickname REST path.
+    pub user_id: String,
+}
+
+/// Read numbered pool credentials `{PREFIX}_TOKEN_N` / `{PREFIX}_APP_ID_N`,
+/// starting at 1, stopping at the first gap.
+fn read_pool(prefix: &str) -> Vec<PoolBot> {
+    let mut bots = Vec::new();
+    for n in 1.. {
+        match (opt(&format!("{prefix}_TOKEN_{n}")), opt(&format!("{prefix}_APP_ID_{n}"))) {
+            (Some(token), Some(user_id)) => bots.push(PoolBot { token, user_id }),
+            _ => break,
+        }
+    }
+    bots
 }

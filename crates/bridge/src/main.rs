@@ -8,6 +8,7 @@
 
 mod config;
 mod coordinator;
+mod nick;
 mod supervisor;
 
 use config::Config;
@@ -142,6 +143,11 @@ fn preflight(cfg: &Config) {
         jitter_frames = cfg.jitter_frames,
         "audio settings"
     );
+
+    let (discord_pool, fluxer_pool) = (cfg.discord_pool().len(), cfg.fluxer_pool().len());
+    if discord_pool > 0 || fluxer_pool > 0 {
+        tracing::info!(discord_pool, fluxer_pool, "per-user pool bots configured");
+    }
 
     let missing = cfg.missing_required();
     if missing.is_empty() {

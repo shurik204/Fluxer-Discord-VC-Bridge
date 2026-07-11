@@ -201,6 +201,8 @@ dependencies = [
  "dotenvy",
  "fluxer-gateway",
  "fluxer-voice",
+ "reqwest",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-appender",
