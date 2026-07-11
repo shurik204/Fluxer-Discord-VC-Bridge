@@ -31,8 +31,15 @@ pub async fn run(cfg: &Config) -> Result<()> {
     let f_token = cfg.value("FLUXER_BOT_TOKEN").context("FLUXER_BOT_TOKEN is required")?;
     let f_guild = cfg.value("FLUXER_GUILD_ID").context("FLUXER_GUILD_ID is required")?;
 
-    let discord = Gateway::connect(GatewayConfig::new(d_url, d_token)).await.context("Discord gateway")?;
-    let fluxer = Gateway::connect(GatewayConfig::new(f_url, f_token)).await.context("Fluxer gateway")?;
+    // Seed each bot's own user id (== application id) so it's excluded from
+    // head-counts even if READY carries no user object (Fluxer).
+    let mut d_cfg = GatewayConfig::new(d_url, d_token);
+    d_cfg.bot_user_id = cfg.value("DISCORD_APPLICATION_ID");
+    let mut f_cfg = GatewayConfig::new(f_url, f_token);
+    f_cfg.bot_user_id = cfg.value("FLUXER_APPLICATION_ID");
+
+    let discord = Gateway::connect(d_cfg).await.context("Discord gateway")?;
+    let fluxer = Gateway::connect(f_cfg).await.context("Fluxer gateway")?;
 
     info!("waiting for both guild snapshots…");
     discord.wait_ready().await;

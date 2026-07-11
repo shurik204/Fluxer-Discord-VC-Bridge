@@ -24,11 +24,15 @@ pub struct GatewayConfig {
     pub url: String,
     pub token: String,
     pub intents: u64,
+    /// The bot's own user id, if known up front (equals the application id).
+    /// Used to exclude the bot from voice-channel head-counts even when READY
+    /// carries no `user` object (as on Fluxer).
+    pub bot_user_id: Option<String>,
 }
 
 impl GatewayConfig {
     pub fn new(url: impl Into<String>, token: impl Into<String>) -> Self {
-        Self { url: url.into(), token: token.into(), intents: intents::DEFAULT }
+        Self { url: url.into(), token: token.into(), intents: intents::DEFAULT, bot_user_id: None }
     }
 }
 
@@ -122,7 +126,7 @@ impl Gateway {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
         let shared = Arc::new(Shared {
             guilds: Mutex::new(HashMap::new()),
-            bot_user_id: Mutex::new(None),
+            bot_user_id: Mutex::new(cfg.bot_user_id.clone()),
             bot_session: Mutex::new(None),
             pending: Mutex::new(None),
             changed: Notify::new(),
@@ -361,7 +365,11 @@ fn dispatch(inc: &Incoming, shared: &Shared) {
     match inc.t.as_deref().unwrap_or_default() {
         "READY" => {
             if let Some(r) = parse::<Ready>(&inc.d) {
-                *shared.bot_user_id.lock().unwrap() = r.user.map(|u| u.id);
+                // Only overwrite if READY actually carried a user; otherwise keep
+                // the id seeded from config (Fluxer's READY has no user object).
+                if let Some(user) = r.user {
+                    *shared.bot_user_id.lock().unwrap() = Some(user.id);
+                }
                 debug!("gateway READY");
             }
         }

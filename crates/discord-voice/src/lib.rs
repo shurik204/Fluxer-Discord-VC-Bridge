@@ -15,12 +15,13 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use bridge_core::{mix_into, AudioFrame, MixStrategy, CHANNELS, FRAME_LEN, SAMPLE_RATE};
 use songbird::{
     driver::{DecodeConfig, DecodeMode, Driver},
-    events::{CoreEvent, Event, EventContext, EventHandler},
+    events::{CoreEvent, Event, EventContext, EventHandler, TrackEvent},
     id::{ChannelId, GuildId, UserId},
     input::{Input, RawAdapter},
     Config, ConnectionInfo,
@@ -37,6 +38,8 @@ pub struct DiscordVoice {
     outgoing: flume::Sender<AudioFrame>,
     /// Mixed audio from Discord speakers (to publish into Fluxer).
     incoming: mpsc::Receiver<AudioFrame>,
+    /// Count of dropped playback frames (for rate-limited logging).
+    dropped: AtomicU64,
 }
 
 impl DiscordVoice {
@@ -71,6 +74,9 @@ impl DiscordVoice {
             Event::Core(CoreEvent::VoiceTick),
             VoiceMixer { tx: in_tx, strategy },
         );
+        // Surface why a playback track ends/errors (diagnostics).
+        driver.add_global_event(Event::Track(TrackEvent::Error), TrackDiag);
+        driver.add_global_event(Event::Track(TrackEvent::End), TrackDiag);
 
         driver
             .connect(info)
@@ -85,13 +91,16 @@ impl DiscordVoice {
         driver.play_input(input);
         info!("playing bridge audio into Discord");
 
-        Ok(Self { _driver: driver, outgoing: out_tx, incoming: in_rx })
+        Ok(Self { _driver: driver, outgoing: out_tx, incoming: in_rx, dropped: AtomicU64::new(0) })
     }
 
     /// Queue a frame to play into Discord (drops it if playback has fallen behind).
     pub fn send_frame(&self, frame: AudioFrame) {
         if self.outgoing.try_send(frame).is_err() {
-            warn!("discord playback queue full — dropping a frame");
+            let n = self.dropped.fetch_add(1, Ordering::Relaxed);
+            if n % 250 == 0 {
+                warn!(dropped_total = n + 1, "discord playback queue full (playback track may have failed)");
+            }
         }
     }
 
@@ -134,6 +143,21 @@ impl EventHandler for VoiceMixer {
                 let mut out = AudioFrame::silence();
                 mix_into(self.strategy, &slices, &mut out.samples);
                 let _ = self.tx.try_send(out); // drop under backpressure
+            }
+        }
+        None
+    }
+}
+
+/// Logs when the playback track ends or errors, so failures aren't silent.
+struct TrackDiag;
+
+#[async_trait]
+impl EventHandler for TrackDiag {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(list) = ctx {
+            for (state, _handle) in *list {
+                warn!(mode = ?state.playing, "discord playback track ended/errored");
             }
         }
         None
