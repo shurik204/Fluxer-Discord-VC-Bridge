@@ -9,7 +9,6 @@
 mod config;
 mod coordinator;
 mod supervisor;
-mod wiring;
 
 use config::Config;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};

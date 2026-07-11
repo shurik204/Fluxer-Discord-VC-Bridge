@@ -37,19 +37,22 @@ pub struct FluxerVoice {
     outgoing: mpsc::Sender<AudioFrame>,
     /// Mixed audio coming from Fluxer participants (to play into Discord).
     incoming: mpsc::Receiver<AudioFrame>,
-    /// Kept alive so the connection and its tasks stay up.
-    _room: Arc<Room>,
+    /// The LiveKit room; kept alive, and closed explicitly on teardown so the
+    /// bot doesn't linger as a ghost participant.
+    room: Arc<Room>,
 }
 
 impl FluxerVoice {
     /// Connect to the LiveKit room and start publishing + mixing.
     ///
     /// `endpoint`/`token` come straight from the gateway's `VOICE_SERVER_UPDATE`.
+    /// `bot_user_id` (the bot's own id) lets us ignore our own/ghost participants.
     pub async fn connect(
         endpoint: &str,
         token: &str,
         strategy: MixStrategy,
         jitter_frames: usize,
+        bot_user_id: Option<String>,
     ) -> anyhow::Result<Self> {
         let (room, room_events) = Room::connect(endpoint, token, RoomOptions::default()).await?;
         let room = Arc::new(room);
@@ -79,12 +82,22 @@ impl FluxerVoice {
 
         // ── Subscribe: re-frame + buffer + mix on a 20 ms tick ──────────────
         let buffers: Buffers = Arc::new(Mutex::new(HashMap::new()));
-        spawn_subscriber(room_events, buffers.clone(), jitter_frames);
+        spawn_subscriber(room_events, buffers.clone(), jitter_frames, bot_user_id);
 
         let (incoming_tx, incoming_rx) = mpsc::channel::<AudioFrame>(64);
         spawn_mixer(buffers, incoming_tx, strategy);
 
-        Ok(Self { outgoing: outgoing_tx, incoming: incoming_rx, _room: room })
+        Ok(Self { outgoing: outgoing_tx, incoming: incoming_rx, room })
+    }
+
+    /// Cleanly disconnect from the LiveKit room. Without this, dropping the room
+    /// can leave the bot as a lingering ("ghost") participant in the channel.
+    pub async fn close(&self) {
+        if let Err(e) = self.room.close().await {
+            warn!(error = %e, "error closing LiveKit room");
+        } else {
+            info!("left Fluxer voice (LiveKit room closed)");
+        }
     }
 
     /// Queue a frame to publish into Fluxer. Drops the frame (with a warning) if
@@ -124,14 +137,24 @@ fn spawn_subscriber(
     mut events: mpsc::UnboundedReceiver<RoomEvent>,
     buffers: Buffers,
     jitter_frames: usize,
+    bot_user_id: Option<String>,
 ) {
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             match event {
                 RoomEvent::TrackSubscribed { track, publication, participant } => {
                     let RemoteTrack::Audio(audio) = track else { continue };
+                    let identity = participant.identity().0;
+                    // Ignore our own/ghost participants (LiveKit identity embeds
+                    // the user id as `user_<id>_<name>`) to avoid feedback.
+                    if let Some(bot) = &bot_user_id {
+                        if identity.contains(bot) {
+                            debug!(%identity, "skipping own/ghost participant");
+                            continue;
+                        }
+                    }
                     let key = publication.sid().to_string();
-                    info!(participant = %participant.identity(), sid = %key, "subscribed to audio track");
+                    info!(participant = %identity, sid = %key, "subscribed to audio track");
                     buffers.lock().unwrap().insert(key.clone(), SourceBuffer::new(jitter_frames));
                     spawn_track_reader(audio, key, buffers.clone());
                 }

@@ -16,7 +16,6 @@ use fluxer_voice::FluxerVoice;
 use tracing::{error, info};
 
 use crate::config::Config;
-use crate::wiring::Session;
 
 const DISCORD_GATEWAY_DEFAULT: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 /// Re-evaluation cadence when nothing else wakes us.
@@ -142,7 +141,7 @@ async fn bridge_pair(
         .context("need bot user id: READY had none and DISCORD_APPLICATION_ID is unset")?
         .parse::<u64>()
         .context("bot user id must be numeric")?;
-    let discord = DiscordVoice::connect(
+    let mut discord = DiscordVoice::connect(
         &dvc.endpoint,
         &dvc.token,
         &session_id,
@@ -158,46 +157,52 @@ async fn bridge_pair(
         .join_and_get_server(f_guild, &pair.fluxer_channel)
         .await
         .context("joining Fluxer voice")?;
-    let fluxer = FluxerVoice::connect(&fvc.endpoint, &fvc.token, strategy, cfg.jitter_frames).await?;
+    let mut fluxer = FluxerVoice::connect(
+        &fvc.endpoint,
+        &fvc.token,
+        strategy,
+        cfg.jitter_frames,
+        cfg.value("FLUXER_APPLICATION_ID"),
+    )
+    .await?;
 
     info!("both sides joined — audio bridging live");
-    let mut pump = tokio::spawn(Session::new(discord, fluxer).run());
 
-    // Watch occupancy; end when a side empties, a leg dies, or a gateway drops.
+    // Pump audio inline (not spawned) so we can tear down gracefully. A steady
+    // tick drives the occupancy check between frames.
+    let mut check = tokio::time::interval(EVAL_INTERVAL);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     let result = loop {
         tokio::select! {
-            joined = &mut pump => {
-                break joined.map_err(|e| anyhow!("pump task panicked: {e}")).and_then(|r| r);
+            from_discord = discord.recv_frame() => match from_discord {
+                Some(frame) => fluxer.send_frame(frame).await,
+                None => break Ok(()),
+            },
+            from_fluxer = fluxer.recv_frame() => match from_fluxer {
+                Some(frame) => discord.send_frame(frame),
+                None => break Ok(()),
+            },
+            _ = check.tick() => {
+                if discord_gw.is_closed() || fluxer_gw.is_closed() {
+                    break Err(anyhow!("gateway disconnected during bridge"));
+                }
+                let d_humans = humans_in(discord_gw, d_guild, &pair.discord_channel);
+                let f_humans = humans_in(fluxer_gw, f_guild, &pair.fluxer_channel);
+                if d_humans == 0 || f_humans == 0 {
+                    info!(d_humans, f_humans, "a side emptied — ending bridge");
+                    break Ok(());
+                }
             }
-            _ = discord_gw.changed() => {}
-            _ = fluxer_gw.changed() => {}
-            _ = tokio::time::sleep(EVAL_INTERVAL) => {}
-        }
-        if discord_gw.is_closed() || fluxer_gw.is_closed() {
-            break Err(anyhow!("gateway disconnected during bridge"));
-        }
-        let d_humans = humans_in(discord_gw, d_guild, &pair.discord_channel);
-        let f_humans = humans_in(fluxer_gw, f_guild, &pair.fluxer_channel);
-        // Diagnostic: show exactly who is counted on each side, and each bot id.
-        info!(
-            d_humans,
-            f_humans,
-            discord_bot = ?discord_gw.bot_user_id(),
-            discord_occupants = ?discord_gw.channel_occupants(d_guild, &pair.discord_channel),
-            fluxer_bot = ?fluxer_gw.bot_user_id(),
-            fluxer_occupants = ?fluxer_gw.channel_occupants(f_guild, &pair.fluxer_channel),
-            "occupancy check"
-        );
-        if d_humans == 0 || f_humans == 0 {
-            info!(d_humans, f_humans, "a side emptied — ending bridge");
-            break Ok(());
         }
     };
 
-    // Tear down: aborting the pump drops both media legs (leaving their voice).
-    pump.abort();
+    // Graceful teardown: leave both gateways and explicitly close the LiveKit
+    // room so the bot doesn't linger as a ghost participant. `discord` drops at
+    // the end of scope, so Songbird leaves the Discord channel.
     let _ = discord_gw.leave_voice(d_guild);
     let _ = fluxer_gw.leave_voice(f_guild);
+    fluxer.close().await;
     result
 }
 
