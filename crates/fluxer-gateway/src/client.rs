@@ -112,10 +112,11 @@ impl Gateway {
     /// Connect, identify, and start tracking guild voice state.
     pub async fn connect(cfg: GatewayConfig) -> Result<Self> {
         install_crypto_provider();
-        let (ws, _resp) = tokio_tungstenite::connect_async(cfg.url.as_str())
+        let url = normalize_ws_url(&cfg.url);
+        let (ws, _resp) = tokio_tungstenite::connect_async(url.as_str())
             .await
-            .with_context(|| format!("connecting to gateway at {}", cfg.url))?;
-        info!(url = %cfg.url, "gateway websocket connected");
+            .with_context(|| format!("connecting to gateway at {url}"))?;
+        info!(%url, "gateway websocket connected");
 
         let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
@@ -300,6 +301,21 @@ impl Gateway {
     }
 }
 
+/// Ensure the URL has an origin path before its query string. Some gateways
+/// (Fluxer runs Caddy) reject `wss://host?query` with HTTP 400 because the
+/// request target lacks a leading `/`; this rewrites it to `wss://host/?query`.
+fn normalize_ws_url(url: &str) -> String {
+    if let Some(q) = url.find('?') {
+        if let Some(scheme) = url.find("://") {
+            let authority = &url[scheme + 3..q];
+            if !authority.contains('/') {
+                return format!("{}/{}", &url[..q], &url[q..]);
+            }
+        }
+    }
+    url.to_string()
+}
+
 /// Install a process-wide rustls crypto provider exactly once. Required because
 /// the dependency graph enables both `ring` and `aws-lc-rs`, leaving rustls
 /// unable to pick a default on its own (it would panic on first TLS use).
@@ -408,5 +424,29 @@ fn dispatch(inc: &Incoming, shared: &Shared) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_ws_url;
+
+    #[test]
+    fn inserts_slash_before_query_when_missing() {
+        assert_eq!(
+            normalize_ws_url("wss://gateway.fluxer.app?v=1&encoding=json"),
+            "wss://gateway.fluxer.app/?v=1&encoding=json"
+        );
+    }
+
+    #[test]
+    fn leaves_urls_with_a_path_untouched() {
+        for url in [
+            "wss://gateway.discord.gg/?v=10&encoding=json",
+            "wss://gateway.fluxer.app/?v=1",
+            "wss://gateway.fluxer.app", // no query at all
+        ] {
+            assert_eq!(normalize_ws_url(url), url);
+        }
     }
 }
