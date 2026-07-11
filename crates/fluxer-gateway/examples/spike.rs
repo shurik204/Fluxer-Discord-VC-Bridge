@@ -27,27 +27,38 @@ async fn main() -> anyhow::Result<()> {
     let url = env("FLUXER_GATEWAY_URL")?;
     let token = env("FLUXER_BOT_TOKEN")?;
     let guild = env("FLUXER_GUILD_ID")?;
-    let channel = env("FLUXER_VOICE_CHANNEL_ID")?;
+    // Optional: a specific channel to join; otherwise we pick the first discovered.
+    let wanted = std::env::var("FLUXER_VOICE_CHANNEL_ID").ok().filter(|s| !s.is_empty());
 
     let gw = Gateway::connect(GatewayConfig::new(url, token)).await?;
     println!("connected — waiting for the guild snapshot…");
     gw.wait_ready().await;
 
+    let channels = gw.voice_channels(&guild);
     println!("\nVoice channels in guild {guild}:");
-    for ch in gw.voice_channels(&guild) {
+    if channels.is_empty() {
+        println!("  (none — check FLUXER_GUILD_ID, that the bot is in this server, and intents)");
+    }
+    for ch in &channels {
         println!("  {:<24} {} human(s)  [id {}]", ch.name, ch.humans, ch.id);
     }
 
-    println!("\njoining channel {channel}…");
-    match gw.join_and_get_server(&guild, &channel).await {
-        Ok(voice) => {
-            println!("\n★ VOICE_SERVER_UPDATE — the LiveKit handoff ★");
-            println!("  endpoint   : {}", voice.endpoint);
-            println!("  session_id : {:?}", voice.session_id);
-            println!("  token      : {} chars (starts {}…)", voice.token.len(),
-                &voice.token.chars().take(12).collect::<String>());
+    let channel = wanted.or_else(|| channels.first().map(|c| c.id.clone()));
+    match channel {
+        Some(ch) => {
+            println!("\njoining channel {ch}…");
+            match gw.join_and_get_server(&guild, &ch).await {
+                Ok(voice) => {
+                    println!("\n★ VOICE_SERVER_UPDATE — the LiveKit handoff ★");
+                    println!("  endpoint   : {}", voice.endpoint);
+                    println!("  session_id : {:?}", voice.session_id);
+                    println!("  token      : {} chars (starts {}…)", voice.token.len(),
+                        &voice.token.chars().take(12).collect::<String>());
+                }
+                Err(e) => println!("join failed: {e:#}"),
+            }
         }
-        Err(e) => println!("join failed: {e:#}"),
+        None => println!("\nno voice channels to test a join (discovery above still confirms the connection)"),
     }
     Ok(())
 }
