@@ -1,0 +1,194 @@
+//! The Fluxer voice **media leg**.
+//!
+//! Given the LiveKit `endpoint` + `token` obtained from the gateway
+//! (`fluxer-gateway`), this connects to the LiveKit room and bridges PCM in both
+//! directions using the bridge's canonical 20 ms / 48 kHz / stereo frame:
+//!
+//! * **Outbound** — [`FluxerVoice::send_frame`] pushes a frame (the mixed
+//!   Discord audio) into a single published LiveKit track that Fluxer users hear.
+//! * **Inbound** — every remote participant's audio is re-framed, buffered, and
+//!   mixed on a 20 ms tick; [`FluxerVoice::recv_frame`] yields that mix (to play
+//!   into Discord).
+//!
+//! We never subscribe to our own track, so there is no feedback path.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bridge_core::{mix_into, AudioFrame, MixStrategy, SourceBuffer, CHANNELS, FRAME_LEN, SAMPLES_PER_CHANNEL, SAMPLE_RATE};
+use futures_util::StreamExt;
+use livekit::options::TrackPublishOptions;
+use livekit::prelude::*;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::RtcAudioSource;
+use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use livekit::webrtc::prelude::{AudioFrame as LkAudioFrame, AudioSourceOptions};
+use tokio::sync::mpsc;
+use tracing::{debug, error, info, warn};
+
+/// Per-track jitter buffers, keyed by track SID, shared between the reader tasks
+/// (which push) and the mix task (which pulls).
+type Buffers = Arc<Mutex<HashMap<String, SourceBuffer>>>;
+
+/// A connected Fluxer voice session.
+pub struct FluxerVoice {
+    /// Frames to publish into Fluxer (the mixed audio from the Discord side).
+    outgoing: mpsc::Sender<AudioFrame>,
+    /// Mixed audio coming from Fluxer participants (to play into Discord).
+    incoming: mpsc::Receiver<AudioFrame>,
+    /// Kept alive so the connection and its tasks stay up.
+    _room: Arc<Room>,
+}
+
+impl FluxerVoice {
+    /// Connect to the LiveKit room and start publishing + mixing.
+    ///
+    /// `endpoint`/`token` come straight from the gateway's `VOICE_SERVER_UPDATE`.
+    pub async fn connect(
+        endpoint: &str,
+        token: &str,
+        strategy: MixStrategy,
+        jitter_frames: usize,
+    ) -> anyhow::Result<Self> {
+        let (room, room_events) = Room::connect(endpoint, token, RoomOptions::default()).await?;
+        let room = Arc::new(room);
+        info!(endpoint, "connected to LiveKit room");
+
+        // ── Publish one track fed by `outgoing` frames ──────────────────────
+        let source = NativeAudioSource::new(
+            AudioSourceOptions::default(),
+            SAMPLE_RATE,
+            CHANNELS as u32,
+            100, // internal queue (ms)
+        );
+        let track = LocalAudioTrack::create_audio_track(
+            "bridge-discord",
+            RtcAudioSource::Native(source.clone()),
+        );
+        room.local_participant()
+            .publish_track(
+                LocalTrack::Audio(track),
+                TrackPublishOptions { source: TrackSource::Microphone, ..Default::default() },
+            )
+            .await?;
+        info!("published bridge audio track to Fluxer");
+
+        let (outgoing_tx, outgoing_rx) = mpsc::channel::<AudioFrame>(64);
+        spawn_publisher(source, outgoing_rx);
+
+        // ── Subscribe: re-frame + buffer + mix on a 20 ms tick ──────────────
+        let buffers: Buffers = Arc::new(Mutex::new(HashMap::new()));
+        spawn_subscriber(room_events, buffers.clone(), jitter_frames);
+
+        let (incoming_tx, incoming_rx) = mpsc::channel::<AudioFrame>(64);
+        spawn_mixer(buffers, incoming_tx, strategy);
+
+        Ok(Self { outgoing: outgoing_tx, incoming: incoming_rx, _room: room })
+    }
+
+    /// Queue a frame to publish into Fluxer. Drops the frame (with a warning) if
+    /// the publisher has fallen behind, rather than blocking the caller.
+    pub async fn send_frame(&self, frame: AudioFrame) {
+        if self.outgoing.try_send(frame).is_err() {
+            warn!("fluxer publish queue full — dropping a frame");
+        }
+    }
+
+    /// Await the next mixed frame from Fluxer participants.
+    pub async fn recv_frame(&mut self) -> Option<AudioFrame> {
+        self.incoming.recv().await
+    }
+}
+
+/// Push outgoing frames into the LiveKit source as fast as they arrive.
+fn spawn_publisher(source: NativeAudioSource, mut rx: mpsc::Receiver<AudioFrame>) {
+    tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            let lk = LkAudioFrame {
+                data: std::borrow::Cow::Borrowed(&frame.samples),
+                sample_rate: SAMPLE_RATE,
+                num_channels: CHANNELS as u32,
+                samples_per_channel: SAMPLES_PER_CHANNEL as u32,
+            };
+            if let Err(e) = source.capture_frame(&lk).await {
+                error!(error = %e, "failed to publish audio frame to Fluxer");
+            }
+        }
+        debug!("publisher task ended (outgoing channel closed)");
+    });
+}
+
+/// Handle track subscribe/unsubscribe, spawning a reader per remote audio track.
+fn spawn_subscriber(
+    mut events: mpsc::UnboundedReceiver<RoomEvent>,
+    buffers: Buffers,
+    jitter_frames: usize,
+) {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            match event {
+                RoomEvent::TrackSubscribed { track, publication, participant } => {
+                    let RemoteTrack::Audio(audio) = track else { continue };
+                    let key = publication.sid().to_string();
+                    info!(participant = %participant.identity(), sid = %key, "subscribed to audio track");
+                    buffers.lock().unwrap().insert(key.clone(), SourceBuffer::new(jitter_frames));
+                    spawn_track_reader(audio, key, buffers.clone());
+                }
+                RoomEvent::TrackUnsubscribed { publication, .. } => {
+                    let key = publication.sid().to_string();
+                    buffers.lock().unwrap().remove(&key);
+                    debug!(sid = %key, "unsubscribed audio track");
+                }
+                RoomEvent::Disconnected { reason } => {
+                    warn!(?reason, "disconnected from LiveKit room");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// Read one track's PCM, re-chunk to 20 ms frames, push into its jitter buffer.
+fn spawn_track_reader(audio: RemoteAudioTrack, key: String, buffers: Buffers) {
+    tokio::spawn(async move {
+        // Ask LiveKit for exactly our canonical format so no resampling is needed.
+        let mut stream = NativeAudioStream::new(audio.rtc_track(), SAMPLE_RATE as i32, CHANNELS as i32);
+        let mut acc: Vec<i16> = Vec::with_capacity(FRAME_LEN * 2);
+        while let Some(frame) = stream.next().await {
+            acc.extend_from_slice(&frame.data);
+            while acc.len() >= FRAME_LEN {
+                let chunk: Vec<i16> = acc.drain(..FRAME_LEN).collect();
+                let af = AudioFrame::from_stereo(&chunk);
+                match buffers.lock().unwrap().get_mut(&key) {
+                    Some(buf) => buf.push(af),
+                    None => return, // track was removed; stop reading
+                }
+            }
+        }
+        buffers.lock().unwrap().remove(&key);
+        debug!(sid = %key, "track reader ended");
+    });
+}
+
+/// Every 20 ms, pull one frame per active source and mix them into `incoming`.
+fn spawn_mixer(buffers: Buffers, tx: mpsc::Sender<AudioFrame>, strategy: MixStrategy) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let frames: Vec<AudioFrame> = {
+                let mut map = buffers.lock().unwrap();
+                map.values_mut().map(|b| b.pull()).collect()
+            };
+            let slices: Vec<&[i16]> = frames.iter().map(|f| f.samples.as_slice()).collect();
+            let mut out = AudioFrame::silence();
+            mix_into(strategy, &slices, &mut out.samples);
+            if tx.send(out).await.is_err() {
+                break; // consumer gone
+            }
+        }
+    });
+}

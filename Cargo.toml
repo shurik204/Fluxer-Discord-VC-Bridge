@@ -7,9 +7,9 @@ members = [
     "crates/bridge-core",
     "crates/bridge",
     "crates/fluxer-gateway",
+    "crates/fluxer-voice",
     # Added in later phases (kept out until their native deps are proven):
     # "crates/discord-voice",
-    # "crates/fluxer-voice",
 ]
 
 # Dependency versions are pinned once here and referenced from each crate with
@@ -27,6 +27,7 @@ thiserror = "2"
 dashmap = "6"
 dotenvy = "0.15"
 tracing-appender = "0.2"
+livekit = "0.7.51"
 
 [profile.release]
 lto = "thin"

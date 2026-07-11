@@ -1,0 +1,13 @@
+[package]
+name = "fluxer-voice"
+version = "0.1.0"
+edition = "2021"
+description = "Fluxer voice media leg: connect to the LiveKit room and bridge PCM in/out."
+
+[dependencies]
+bridge-core = { path = "../bridge-core" }
+livekit = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
