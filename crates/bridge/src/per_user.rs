@@ -178,6 +178,10 @@ struct SideManager {
     /// Number of configured pool credentials for this side.
     pool_count: usize,
     idle: VecDeque<PoolBot>,
+    /// Credentials retired this session because their bot couldn't join (bad
+    /// account, or a platform limit on bots-per-channel). Their slots are covered
+    /// by the shared Bridge voice instead of dropped.
+    dead: Vec<PoolBot>,
     /// remote user → (their pool bot, its credential).
     assigned: HashMap<String, (PoolMember, PoolBot)>,
     connecting: HashSet<String>,
@@ -225,6 +229,7 @@ impl SideManager {
             channel: channel.to_string(),
             pool_count: creds.len(),
             idle: creds.into(),
+            dead: Vec::new(),
             assigned: HashMap::new(),
             connecting: HashSet::new(),
             receiver: None,
@@ -278,11 +283,14 @@ impl SideManager {
                 }
             }
         }
-        // 4. Standalone Bridge bot: needed as overflow voice, or (no pool bots) as
-        //    the sole ears + voice.
-        let needs_bridge = self.pool_count == 0 || present.len() > self.pool_count;
+        // 4. Standalone Bridge bot: needed as overflow voice for speakers the pool
+        //    can't serve, or (no serviceable pool bots) as the sole ears + voice.
+        //    Use the *effective* pool size — configured minus credentials that
+        //    couldn't join — so a broken/blocked pool slot is covered, not dropped.
+        let effective = self.pool_count.saturating_sub(self.dead.len());
+        let needs_bridge = effective == 0 || present.len() > effective;
         if needs_bridge && self.bridge.is_none() && !self.bridge_connecting {
-            self.spawn_connect_bridge(self.pool_count == 0);
+            self.spawn_connect_bridge(effective == 0);
         } else if !needs_bridge {
             if let Some(member) = self.bridge.take() {
                 info!("overflow cleared — Bridge bot leaving");
@@ -363,7 +371,17 @@ impl SideManager {
                         }
                         self.assigned.insert(user, (m, cred));
                     }
-                    None => self.idle.push_back(cred),
+                    // Couldn't join. Retire the credential rather than spinning on
+                    // it forever; the speaker falls back to the shared Bridge voice.
+                    None => {
+                        warn!(
+                            bot = %cred.user_id, %user,
+                            "pool bot couldn't join — retiring that slot; speaker uses the shared Bridge voice. \
+                             Check that this bot is in the server with Connect/Speak, or whether the platform \
+                             limits bots per channel."
+                        );
+                        self.dead.push(cred);
+                    }
                 }
             }
             Ready::Bridge { member } => {
