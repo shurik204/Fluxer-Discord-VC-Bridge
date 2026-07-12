@@ -1,5 +1,3 @@
-// Wired into the per-user coordinator in the next increment.
-#![allow(dead_code)]
 //! Pool bots: extra bot accounts, each representing **one** remote user on the
 //! other platform — carrying that user's nickname and publishing/playing only
 //! their audio. A Fluxer pool bot shows a Discord speaker inside Fluxer; a

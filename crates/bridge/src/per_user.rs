@@ -273,7 +273,10 @@ impl SideManager {
             self.spawn_connect_pool(user.clone(), cred, as_receiver);
         }
         // 3. If we still have no receiver but do have a pool bot, promote one by
-        //    reconnecting it as the receiver (a brief blip for that user).
+        //    reconnecting it as the receiver. Note: the receiver is the *only* bot
+        //    forwarding this side's speakers, so while it reconnects (~1-2s) this
+        //    side's whole receive pauses, not just the promoted user's. It only
+        //    happens when the current listener's user leaves the channel.
         if self.pool_count > 0 && self.receiver.is_none() && !self.receiver_pending {
             if let Some(user) = self.assigned.keys().next().cloned() {
                 if let Some((member, cred)) = self.assigned.remove(&user) {
@@ -678,10 +681,12 @@ pub async fn bridge_pair_per_user(
     };
 
     // ── Teardown ──────────────────────────────────────────────────────────────
+    // Every voice connection belongs to a pool bot or the Bridge (their own
+    // gateways); `close_all` leaves + closes them. The coordinator's gateways here
+    // only watch occupancy — they never join voice in per-user mode — so there's
+    // nothing to leave on them.
     fluxer_side.close_all().await;
     discord_side.close_all().await;
-    let _ = discord_gw.leave_voice(d_guild);
-    let _ = fluxer_gw.leave_voice(f_guild);
     result
 }
 

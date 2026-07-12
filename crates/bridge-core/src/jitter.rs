@@ -48,6 +48,11 @@ impl SourceBuffer {
         self.queue.len()
     }
 
+    /// Whether no frames are queued.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     /// Whether the buffer has passed prebuffering and is actively yielding.
     pub fn is_playing(&self) -> bool {
         self.playing

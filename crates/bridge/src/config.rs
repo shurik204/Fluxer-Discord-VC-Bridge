@@ -112,7 +112,6 @@ impl Config {
 
 /// One pool bot's credentials.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // fields consumed when the registry is wired in (next increment)
 pub struct PoolBot {
     pub token: String,
     /// The bot's own user id (== application id); needed for the nickname REST path.

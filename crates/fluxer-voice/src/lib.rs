@@ -137,13 +137,6 @@ impl FluxerVoice {
         })
     }
 
-    /// Set this bot's display name in the LiveKit room. Used by pool bots to
-    /// appear as the remote user they represent.
-    pub async fn set_name(&self, name: impl Into<String>) -> anyhow::Result<()> {
-        self.room.local_participant().set_name(name.into()).await?;
-        Ok(())
-    }
-
     /// Cleanly disconnect from the LiveKit room. Without this, dropping the room
     /// can leave the bot as a lingering ("ghost") participant in the channel.
     pub async fn close(&self) {
