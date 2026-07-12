@@ -17,6 +17,10 @@ individual channels.
 ## Features
 
 - **Bidirectional** live voice, mixed per side and relayed to the other.
+- **Per-user identity (optional)** — add extra "pool" bot accounts and each remote
+  speaker is re-voiced by their *own* bot wearing their name, instead of collapsing
+  into one mixed relay voice. Overflow past the pool falls back to the shared mix, so
+  no audio is ever dropped.
 - **Name-based auto-discovery** — matches voice channels by name (case-insensitive,
   whitespace-trimmed) across both servers, joining and leaving dynamically as people
   come and go.
@@ -44,6 +48,13 @@ Fluxer's gateway is deliberately Discord-wire-compatible, so a single lightweigh
 gateway client drives both sides: it performs the `VOICE_STATE_UPDATE` →
 `VOICE_SERVER_UPDATE` handshake to obtain each side's voice server (Discord's voice
 endpoint, or Fluxer's LiveKit URL + access token).
+
+With **pool bots** configured, the primary bots instead receive *per speaker*, and
+each remote speaker is routed to a dedicated pool bot that joins the same channel and
+takes that speaker's display name (set via the guild-nickname REST endpoint, since
+LiveKit participant renames are blocked by Fluxer). The result: Discord speakers show
+up as themselves inside Fluxer and vice-versa. See
+[Per-user identity](#per-user-identity-pool-bots) below.
 
 ## Requirements
 
@@ -88,9 +99,30 @@ the complete, commented list). The essentials:
 | `FLUXER_GATEWAY_URL` | `wss://gateway.fluxer.app/?v=1&encoding=json` |
 | `BRIDGE_MIX_STRATEGY` | `saturating_sum` (default), `average`, or `soft_clip` |
 | `BRIDGE_JITTER_FRAMES` | per-speaker buffer depth (latency ↔ robustness) |
+| `{DISCORD,FLUXER}_POOL_TOKEN_N`, `{...}_POOL_APP_ID_N` | optional pool bots for per-user identity |
 | `RUST_LOG`, `BRIDGE_LOG_DIR` | log filter and output directory |
 
 Voice channels are discovered by name, so there are no channel IDs to configure.
+
+### Per-user identity (pool bots)
+
+By default each side is relayed as a single bot. To make remote speakers appear as
+*themselves*, provision extra bot accounts and list them as numbered pairs in `.env`:
+
+```ini
+# Fluxer pool bots re-voice Discord speakers inside Fluxer
+FLUXER_POOL_TOKEN_1=…
+FLUXER_POOL_APP_ID_1=…
+# Discord pool bots re-voice Fluxer speakers inside Discord
+DISCORD_POOL_TOKEN_1=…
+DISCORD_POOL_APP_ID_1=…
+```
+
+Add `_2`, `_3`, … to grow either pool; numbering must be contiguous (the scan stops at
+the first gap). Each pool bot must be a member of the relevant server with **Connect**
+and **Speak**. Configuring *any* pool bot switches the bridge into per-user mode. Size
+each pool for the number of people who talk at once on that side; extra simultaneous
+speakers beyond the pool fall back to the shared mixed relay voice.
 
 ### Mixing strategies
 
@@ -124,8 +156,11 @@ takes a few minutes because of WebRTC.
   empties. Bridging several channels at once would need a separate bot pair per
   channel (not yet implemented).
 - **Hosted Fluxer is alpha.** Its bot/voice API is undocumented and may change.
-- **Single relayed identity.** Each side is relayed as one participant (the bot), not
-  as individual per-speaker identities.
+- **Per-user identity needs a bot per concurrent speaker.** Without pool bots, each
+  side is relayed as one participant. With them, attribution is limited by pool size —
+  speakers past the pool fall back to the shared mixed voice — and each represented
+  speaker consumes one bot account. Names are best-effort (set over REST, subject to
+  each platform's rate limits); avatars are not yet applied.
 
 ## Project layout
 
@@ -135,7 +170,8 @@ crates/
   fluxer-gateway/ Discord-wire-compatible gateway client; obtains the voice server/token
   fluxer-voice/   LiveKit room: publishes the Discord mix, subscribes to + mixes Fluxer speakers
   discord-voice/  Songbird: joins Discord voice, receives + mixes, plays the Fluxer mix
-  bridge/         the binary: configuration, logging, the coordinator, and the reconnect supervisor
+  bridge/         the binary: configuration, logging, the coordinator (mixed + per-user
+                  pool modes), pool-bot management, and the reconnect supervisor
 ```
 
 ## Testing

@@ -371,3 +371,25 @@ fn spawn_mixer(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::user_id_from_identity;
+
+    #[test]
+    fn parses_user_id_from_livekit_identity() {
+        // Fluxer identities look like `user_<id>_<random>`; we route + exclude by <id>.
+        assert_eq!(user_id_from_identity("user_12345_abcdef"), Some("12345".into()));
+        // A trailing separator with no suffix still yields the id.
+        assert_eq!(user_id_from_identity("user_12345_"), Some("12345".into()));
+        // Only the first segment after the prefix is the id; the rest is ignored.
+        assert_eq!(user_id_from_identity("user_12345_ab_cd"), Some("12345".into()));
+    }
+
+    #[test]
+    fn rejects_identities_without_the_expected_shape() {
+        assert_eq!(user_id_from_identity("12345"), None); // no `user_` prefix
+        assert_eq!(user_id_from_identity("user_12345"), None); // no second separator
+        assert_eq!(user_id_from_identity(""), None);
+    }
+}

@@ -14,7 +14,7 @@
 //!                                       └ overflow → primary Discord bot
 //! ```
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -184,13 +184,20 @@ pub async fn bridge_pair_per_user(
     .await?;
 
     // ── Pool bots ─────────────────────────────────────────────────────────────
+    let (fluxer_bots, discord_bots) = (cfg.fluxer_pool(), cfg.discord_pool());
+    // Pool bots publish/play *into* the same channels the primaries receive from,
+    // so the primaries would otherwise hear them and loop the audio straight back.
+    // Exclude every pool bot's own id from each primary's per-source reception.
+    let f_pool_ids: HashSet<String> = fluxer_bots.iter().map(|b| b.user_id.clone()).collect();
+    let d_pool_ids: HashSet<String> = discord_bots.iter().map(|b| b.user_id.clone()).collect();
+
     let (d_channel, f_channel) = (pair.discord_channel.clone(), pair.fluxer_channel.clone());
-    let fluxer_pool = connect_pool(&cfg.fluxer_pool(), "fluxer", |bot| {
+    let fluxer_pool = connect_pool(&fluxer_bots, "fluxer", |bot| {
         let (url, guild, channel) = (f_url.clone(), f_guild.to_string(), f_channel.clone());
         async move { pool::connect_fluxer_pool(&bot, &url, &guild, &channel).await }
     })
     .await;
-    let discord_pool = connect_pool(&cfg.discord_pool(), "discord", |bot| {
+    let discord_pool = connect_pool(&discord_bots, "discord", |bot| {
         let (url, guild, channel) = (d_url.clone(), d_guild.to_string(), d_channel.clone());
         async move { pool::connect_discord_pool(&bot, &url, &guild, &channel).await }
     })
@@ -209,6 +216,9 @@ pub async fn bridge_pair_per_user(
     let result = loop {
         tokio::select! {
             from_discord = discord.recv_source() => match from_discord {
+                // Skip our own Discord pool bots (they're replaying Fluxer audio;
+                // routing them back into Fluxer would echo).
+                Some((user, _)) if d_pool_ids.contains(&user) => {}
                 Some((user, frame)) => {
                     if let Some(overflow) = df.route(&user, frame).await {
                         fluxer.send_frame(overflow).await; // shared fallback into Fluxer
@@ -217,6 +227,8 @@ pub async fn bridge_pair_per_user(
                 None => break Ok(()),
             },
             from_fluxer = fluxer.recv_source() => match from_fluxer {
+                // Skip our own Fluxer pool bots (they're replaying Discord audio).
+                Some((user, _)) if f_pool_ids.contains(&user) => {}
                 Some((user, frame)) => {
                     if let Some(overflow) = fd.route(&user, frame).await {
                         discord.send_frame(overflow); // shared fallback into Discord
