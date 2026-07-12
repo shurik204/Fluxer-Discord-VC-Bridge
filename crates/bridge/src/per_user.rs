@@ -2,9 +2,12 @@
 //!
 //! Each remote speaker is re-voiced by a dedicated **pool bot** wearing their
 //! name + avatar; pool bots track who's in the channel (connect on join, leave on
-//! leave). The "listening" role is folded onto one pool bot, which forwards every
-//! speaker it hears into a shared per-side channel — so there's no idle standalone
-//! bot. A standalone **"Bridge"** bot only joins when it's actually needed:
+//! leave). **Every** pool bot also *listens*, forwarding what it hears into a
+//! shared per-side channel (tagged with its bot id); the loop de-duplicates so
+//! only one copy per speaker is relayed. Because listening is redundant, no idle
+//! standalone bot is needed, and one bot leaving never pauses the receive — the
+//! dedup fails over to another listener. A standalone **"Bridge"** bot only joins
+//! when it's actually needed:
 //!
 //! * **overflow** — more people talk at once than there are pool bots; the Bridge
 //!   bot publishes/plays their mixed audio, or
@@ -12,10 +15,10 @@
 //!   and stays for the session.
 //!
 //! ```text
-//! Discord speakers ─[Discord-side receiver]→ d_in ─→ Fluxer pool bots (per user)
-//!                                                         └ overflow → Fluxer "Bridge"
-//! Fluxer speakers  ─[Fluxer-side receiver]─→ f_in ─→ Discord pool bots (per user)
-//!                                                         └ overflow → Discord "Bridge"
+//! Discord speakers ─[all Discord-side bots listen]→ dedup → d_in ─→ Fluxer pool bots
+//!                                                                      └ overflow → "Bridge"
+//! Fluxer speakers  ─[all Fluxer-side bots listen]─→ dedup → f_in ─→ Discord pool bots
+//!                                                                      └ overflow → "Bridge"
 //! ```
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -163,12 +166,80 @@ async fn connect_bot(
 
 /// Result of a background connect, delivered to the bridge loop.
 enum Ready {
-    Pool { user: String, cred: PoolBot, member: Option<PoolMember>, receiver: bool },
+    Pool { user: String, cred: PoolBot, member: Option<PoolMember> },
     Bridge { member: Option<PoolMember> },
 }
 
-/// Manages every bot in **one** channel: per-user pool bots, a folded-in receiver
-/// among them, and an on-demand standalone "Bridge" bot for overflow (or, when the
+/// One received frame tagged with the bot that forwarded it, so duplicate copies
+/// from redundant listeners can be deduplicated: `(source bot id, speaker, frame)`.
+type SourceFrame = (String, String, AudioFrame);
+
+/// Switch a speaker's audio to another listening bot if the active one goes quiet
+/// for this long (i.e. its bot left the channel). Bounds the receive gap on a
+/// listener leaving to ~this, instead of a full receiver reconnect (~1-2 s).
+const RECEIVER_FAILOVER: Duration = Duration::from_millis(100);
+
+/// De-duplicates a speaker's audio when several bots on a side are all listening
+/// (redundant listeners): forward one "active" source per speaker and fail over
+/// to another if the active source stops. Owned by the bridge loop (single task).
+struct Dedup {
+    active: HashMap<String, (String, std::time::Instant)>,
+}
+
+impl Dedup {
+    fn new() -> Self {
+        Self { active: HashMap::new() }
+    }
+
+    /// Whether to forward this copy (`true`) or drop it as a duplicate (`false`).
+    fn accept(&mut self, source: &str, speaker: &str) -> bool {
+        let now = std::time::Instant::now();
+        match self.active.get_mut(speaker) {
+            None => {
+                self.active.insert(speaker.to_string(), (source.to_string(), now));
+                true
+            }
+            Some((active, last)) => {
+                if active == source {
+                    *last = now;
+                    true
+                } else if now.duration_since(*last) > RECEIVER_FAILOVER {
+                    // The active source went quiet — its bot left. Fail over.
+                    *active = source.to_string();
+                    *last = now;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Forget speakers not heard for a while (they left).
+    fn gc(&mut self) {
+        let now = std::time::Instant::now();
+        self.active.retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(5));
+    }
+}
+
+/// Wrap a per-bot per-source receiver onto the shared channel, tagging every
+/// frame with `source` so the loop can dedupe redundant listeners. The forwarding
+/// task ends when the bot's connection closes (its sender drops).
+fn receiver_channel(
+    source: String,
+    shared: mpsc::Sender<SourceFrame>,
+) -> mpsc::Sender<(String, AudioFrame)> {
+    let (tx, mut rx) = mpsc::channel::<(String, AudioFrame)>(128);
+    tokio::spawn(async move {
+        while let Some((speaker, frame)) = rx.recv().await {
+            let _ = shared.try_send((source.clone(), speaker, frame));
+        }
+    });
+    tx
+}
+
+/// Manages every bot in **one** channel: per-user pool bots (all of which also
+/// listen), and an on-demand standalone "Bridge" bot for overflow (or, when the
 /// side has no pool bots, as the sole ears + voice).
 struct SideManager {
     kind: PoolKind,
@@ -182,19 +253,17 @@ struct SideManager {
     /// account, or a platform limit on bots-per-channel). Their slots are covered
     /// by the shared Bridge voice instead of dropped.
     dead: Vec<PoolBot>,
-    /// remote user → (their pool bot, its credential).
+    /// remote user → (their pool bot, its credential). Every pool bot also
+    /// listens (redundant listeners), so a bot leaving never pauses the receive.
     assigned: HashMap<String, (PoolMember, PoolBot)>,
     connecting: HashSet<String>,
-    /// The remote user whose pool bot is the receiver (ears), if folded onto one.
-    receiver: Option<String>,
-    /// A receiver connect is in flight.
-    receiver_pending: bool,
     /// The standalone Bridge bot's credentials (the primary account).
     bridge_cred: PoolBot,
     bridge: Option<PoolMember>,
     bridge_connecting: bool,
-    /// Where the receiver forwards the speakers it hears.
-    in_tx: mpsc::Sender<(String, AudioFrame)>,
+    /// Shared channel every listener on this side forwards the speakers it hears
+    /// into (tagged with the forwarding bot for dedup).
+    in_tx: mpsc::Sender<SourceFrame>,
     overflow: OverflowMixer,
     client: reqwest::Client,
     /// Source-platform API + token, to look up a speaker's profile.
@@ -214,7 +283,7 @@ impl SideManager {
         channel: &str,
         creds: Vec<PoolBot>,
         bridge_cred: PoolBot,
-        in_tx: mpsc::Sender<(String, AudioFrame)>,
+        in_tx: mpsc::Sender<SourceFrame>,
         client: reqwest::Client,
         fetch_api: &'static str,
         fetch_token: String,
@@ -232,8 +301,6 @@ impl SideManager {
             dead: Vec::new(),
             assigned: HashMap::new(),
             connecting: HashSet::new(),
-            receiver: None,
-            receiver_pending: false,
             bridge_cred,
             bridge: None,
             bridge_connecting: false,
@@ -258,35 +325,19 @@ impl SideManager {
                 info!(%user, "user left the channel — pool bot leaving");
                 tokio::spawn(async move { member.close().await });
                 self.idle.push_back(cred);
-                if self.receiver.as_deref() == Some(user.as_str()) {
-                    self.receiver = None;
-                }
             }
         }
         // 2. Connect a pool bot for each newly-present user, while credentials last.
+        //    Every pool bot also listens, so no single bot's departure pauses the
+        //    receive — the dedup fails over to another listener.
         for user in present {
             if self.assigned.contains_key(user) || self.connecting.contains(user) {
                 continue;
             }
             let Some(cred) = self.idle.pop_front() else { break };
-            let as_receiver = self.pool_count > 0 && self.receiver.is_none() && !self.receiver_pending;
-            self.spawn_connect_pool(user.clone(), cred, as_receiver);
+            self.spawn_connect_pool(user.clone(), cred);
         }
-        // 3. If we still have no receiver but do have a pool bot, promote one by
-        //    reconnecting it as the receiver. Note: the receiver is the *only* bot
-        //    forwarding this side's speakers, so while it reconnects (~1-2s) this
-        //    side's whole receive pauses, not just the promoted user's. It only
-        //    happens when the current listener's user leaves the channel.
-        if self.pool_count > 0 && self.receiver.is_none() && !self.receiver_pending {
-            if let Some(user) = self.assigned.keys().next().cloned() {
-                if let Some((member, cred)) = self.assigned.remove(&user) {
-                    info!(%user, "promoting pool bot to receiver");
-                    tokio::spawn(async move { member.close().await });
-                    self.spawn_connect_pool(user, cred, true);
-                }
-            }
-        }
-        // 4. Standalone Bridge bot: needed as overflow voice for speakers the pool
+        // 3. Standalone Bridge bot: needed as overflow voice for speakers the pool
         //    can't serve, or (no serviceable pool bots) as the sole ears + voice.
         //    Use the *effective* pool size — configured minus credentials that
         //    couldn't join — so a broken/blocked pool slot is covered, not dropped.
@@ -302,14 +353,12 @@ impl SideManager {
         }
     }
 
-    fn spawn_connect_pool(&mut self, user: String, cred: PoolBot, as_receiver: bool) {
+    fn spawn_connect_pool(&mut self, user: String, cred: PoolBot) {
         self.connecting.insert(user.clone());
-        if as_receiver {
-            self.receiver_pending = true;
-        }
         let (kind, url, guild, channel) =
             (self.kind, self.gateway_url.clone(), self.guild.clone(), self.channel.clone());
-        let in_tx = as_receiver.then(|| self.in_tx.clone());
+        // Every pool bot listens, tagging what it hears with its own id for dedup.
+        let in_tx = Some(receiver_channel(cred.user_id.clone(), self.in_tx.clone()));
         let tx = self.ready_tx.clone();
         let (client, fetch_api, fetch_token, label) =
             (self.client.clone(), self.fetch_api, self.fetch_token.clone(), self.source_label);
@@ -329,7 +378,7 @@ impl SideManager {
                         None
                     }
                 };
-            let _ = tx.send(Ready::Pool { user, cred, member, receiver: as_receiver }).await;
+            let _ = tx.send(Ready::Pool { user, cred, member }).await;
         });
     }
 
@@ -337,7 +386,9 @@ impl SideManager {
         self.bridge_connecting = true;
         let (kind, url, guild, channel) =
             (self.kind, self.gateway_url.clone(), self.guild.clone(), self.channel.clone());
-        let in_tx = receiver.then(|| self.in_tx.clone());
+        // As the sole listener (no pool bots on this side), the Bridge forwards
+        // what it hears too — tagged with its own id, like any other listener.
+        let in_tx = receiver.then(|| receiver_channel(self.bridge_cred.user_id.clone(), self.in_tx.clone()));
         let (tx, cred, client) = (self.ready_tx.clone(), self.bridge_cred.clone(), self.client.clone());
         tokio::spawn(async move {
             let member =
@@ -362,16 +413,10 @@ impl SideManager {
 
     fn on_ready(&mut self, ready: Ready) {
         match ready {
-            Ready::Pool { user, cred, member, receiver } => {
+            Ready::Pool { user, cred, member } => {
                 self.connecting.remove(&user);
-                if receiver {
-                    self.receiver_pending = false;
-                }
                 match member {
                     Some(m) => {
-                        if receiver {
-                            self.receiver = Some(user.clone());
-                        }
                         self.assigned.insert(user, (m, cred));
                     }
                     // Couldn't join. Retire the credential rather than spinning on
@@ -437,9 +482,6 @@ impl SideManager {
                 warn!(%user, "pool bot lost its connection — dropping");
                 member.close().await;
                 self.idle.push_back(cred);
-                if self.receiver.as_deref() == Some(user.as_str()) {
-                    self.receiver = None;
-                }
             }
         }
         if self.bridge.as_ref().is_some_and(|b| !b.is_connected()) {
@@ -550,9 +592,11 @@ pub async fn bridge_pair_per_user(
     let mut f_bot_ids = f_pool_ids.clone();
     f_bot_ids.insert(f_app.clone());
 
-    // Shared receive channels, owned here so the receiver role can move between bots.
-    let (f_in_tx, mut f_in_rx) = mpsc::channel::<(String, AudioFrame)>(256); // Fluxer speakers
-    let (d_in_tx, mut d_in_rx) = mpsc::channel::<(String, AudioFrame)>(256); // Discord speakers
+    // Shared receive channels: every listener on a side forwards here, tagged with
+    // its bot id, and the loop dedups. Larger buffers since several listeners feed
+    // each one. `(source bot, speaker, frame)`.
+    let (f_in_tx, mut f_in_rx) = mpsc::channel::<SourceFrame>(512); // Fluxer speakers
+    let (d_in_tx, mut d_in_rx) = mpsc::channel::<SourceFrame>(512); // Discord speakers
 
     // Fluxer channel: pool bots publish Discord users into Fluxer; the receiver
     // hears Fluxer speakers → f_in. Names looked up on Discord (its speakers).
@@ -606,25 +650,29 @@ pub async fn bridge_pair_per_user(
     // low/choppy count for a continuously-talking user localises the loss.
     let mut d_stats: HashMap<String, RouteStats> = HashMap::new();
     let mut f_stats: HashMap<String, RouteStats> = HashMap::new();
+    // Drop duplicate copies of a speaker heard by several listening bots.
+    let mut d_dedup = Dedup::new();
+    let mut f_dedup = Dedup::new();
 
     let result = loop {
         tokio::select! {
-            // Discord speakers → publish into Fluxer (skip our own bots → no echo).
+            // Discord speakers → publish into Fluxer. Skip our own bots (no echo),
+            // and duplicate copies from redundant listeners (dedup).
             from_d = d_in_rx.recv() => match from_d {
-                Some((user, frame)) => {
-                    if !d_bot_ids.contains(&user) {
-                        let r = fluxer_side.route(&user, frame).await;
-                        d_stats.entry(user).or_default().record(r);
+                Some((source, speaker, frame)) => {
+                    if !d_bot_ids.contains(&speaker) && d_dedup.accept(&source, &speaker) {
+                        let r = fluxer_side.route(&speaker, frame).await;
+                        d_stats.entry(speaker).or_default().record(r);
                     }
                 }
                 None => break Ok(()),
             },
             // Fluxer speakers → play into Discord.
             from_f = f_in_rx.recv() => match from_f {
-                Some((user, frame)) => {
-                    if !f_bot_ids.contains(&user) {
-                        let r = discord_side.route(&user, frame).await;
-                        f_stats.entry(user).or_default().record(r);
+                Some((source, speaker, frame)) => {
+                    if !f_bot_ids.contains(&speaker) && f_dedup.accept(&source, &speaker) {
+                        let r = discord_side.route(&speaker, frame).await;
+                        f_stats.entry(speaker).or_default().record(r);
                     }
                 }
                 None => break Ok(()),
@@ -653,6 +701,8 @@ pub async fn bridge_pair_per_user(
                 discord_side.sync(&present_fluxer);
                 fluxer_side.prune_dead().await;
                 discord_side.prune_dead().await;
+                d_dedup.gc();
+                f_dedup.gc();
 
                 // Per-speaker frame accounting since the last tick.
                 for (user, s) in &d_stats {

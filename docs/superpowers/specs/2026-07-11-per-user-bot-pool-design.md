@@ -24,16 +24,17 @@ constraints).
 - `pool.rs` — `PoolMember` + `connect_{fluxer,discord}_pool`.
 - `per_user.rs` — a `SideManager` per channel tracks **presence**: a pool bot
   connects when a user joins (named + avatared right away) and leaves when they do.
-  **The listening role is folded onto one pool bot** (`Receive::PerSource` forwards
-  every speaker into a shared per-side channel owned by the loop), so there's no idle
-  relay bot. A standalone **"Bridge"** bot (the primary account) joins **only** when
-  needed: overflow (present users > pool size), or as the sole ears+voice on a side
-  with no pool bots. `OverflowMixer` mixes overflow into the Bridge voice on a 20 ms
-  clock. Received audio is deduped/echo-suppressed by filtering our own bot ids from
-  the shared channels. Dead bots pruned + reconnected; clean teardown (drains in-flight
-  connects). Tradeoffs: ~1–2 s before a new arrival's bot (or the overflow Bridge)
-  appears; a brief blip on the promoted user when the receiver's user leaves and the
-  role migrates to another pool bot.
+  **Every pool bot also listens** (`Receive::PerSource`), forwarding what it hears —
+  tagged with its bot id — into a shared per-side channel; the loop **de-duplicates**
+  (one active source per speaker, failing over within ~100 ms if the active source's
+  bot leaves). So there's no idle relay bot *and* no receive gap when a listener
+  leaves. A standalone **"Bridge"** bot (the primary account) joins **only** when
+  needed: overflow (present users > effective pool size), or as the sole ears+voice on
+  a side with no pool bots. `OverflowMixer` mixes overflow into the Bridge voice on a
+  20 ms clock. Own-bot ids are filtered from the shared channels to prevent echo. Dead
+  bots pruned + reconnected; clean teardown (drains in-flight connects). Tradeoffs:
+  ~1–2 s before a new arrival's bot (or the overflow Bridge) appears; listening is
+  redundant, so each side's receive bandwidth scales with its pool size.
 - `discord-voice` / `fluxer-voice` — `Receive::PerSource(Sender)` now forwards to a
   caller-owned channel (was an internal `recv_source`), so the receiver role can move
   between bots feeding one stable pipe. `pool::connect_*_pool` take a `Receive`.
