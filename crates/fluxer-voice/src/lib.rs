@@ -97,7 +97,10 @@ impl FluxerVoice {
         room.local_participant()
             .publish_track(
                 LocalTrack::Audio(track),
-                TrackPublishOptions { source: TrackSource::Microphone, ..Default::default() },
+                // Disable DTX so our continuous silence is actually transmitted —
+                // DTX would suppress silence packets and let the track go idle,
+                // defeating the gap-free feed above.
+                TrackPublishOptions { source: TrackSource::Microphone, dtx: false, ..Default::default() },
             )
             .await?;
         info!("published bridge audio track to Fluxer");
@@ -176,10 +179,25 @@ impl FluxerVoice {
     }
 }
 
-/// Push outgoing frames into the LiveKit source as fast as they arrive.
+/// One 20 ms frame; the publisher's real-time floor.
+const FRAME_TIME: Duration = Duration::from_millis(20);
+
+/// Continuously feed the LiveKit source so the published track never goes idle:
+/// real audio when a frame is queued, silence otherwise. An intermittently-fed
+/// track makes the receiver's jitter buffer reset on every resume, which delays
+/// and clips the start of speech and pops at silence↔speech boundaries. A steady,
+/// gap-free stream keeps that buffer warm. `capture_frame` is blocking and paces
+/// to real time; the elapsed-time floor guards against a busy-spin if it returns
+/// early (e.g. while its own buffer still has room).
 fn spawn_publisher(source: NativeAudioSource, mut rx: mpsc::Receiver<AudioFrame>) {
     tokio::spawn(async move {
-        while let Some(mut frame) = rx.recv().await {
+        loop {
+            let start = std::time::Instant::now();
+            let mut frame = match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(mpsc::error::TryRecvError::Empty) => AudioFrame::silence(),
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            };
             // Peak-limit before publishing. This is the only output path without
             // limiting (Songbird soft-clips the Discord side): a single loud
             // speaker relayed by a pool bot, or the summed overflow fallback,
@@ -193,6 +211,9 @@ fn spawn_publisher(source: NativeAudioSource, mut rx: mpsc::Receiver<AudioFrame>
             };
             if let Err(e) = source.capture_frame(&lk).await {
                 error!(error = %e, "failed to publish audio frame to Fluxer");
+            }
+            if let Some(rem) = FRAME_TIME.checked_sub(start.elapsed()) {
+                tokio::time::sleep(rem).await;
             }
         }
         debug!("publisher task ended (outgoing channel closed)");
