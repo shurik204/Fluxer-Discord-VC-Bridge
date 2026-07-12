@@ -22,15 +22,21 @@ constraints).
 - Per-source receive on both legs (`Receive::PerSource` in `discord-voice` /
   `fluxer-voice`); pool bots run `Receive::None` (publish/play only).
 - `pool.rs` — `PoolMember` + `connect_{fluxer,discord}_pool`.
-- `per_user.rs` — `Assigner` tracks channel **presence**: a pool bot connects on
-  demand when a user joins (named + avatared after them right away), and disconnects
-  when they leave; credentials return to the pool. Dead bots are pruned and
-  reconnected. Plus feedback-loop exclusion of pool bot ids from the primaries'
-  reception, and an `OverflowMixer` that mixes speakers past the pool (or mid-connect)
-  into the shared fallback voice on a 20 ms clock. The always-present primary bots are
-  named "Bridge". Clean teardown (incl. draining in-flight connects) on empty/exit.
-  Tradeoff: ~1–2 s connect latency before a new arrival's bot appears (their audio
-  falls back to "Bridge" until then).
+- `per_user.rs` — a `SideManager` per channel tracks **presence**: a pool bot
+  connects when a user joins (named + avatared right away) and leaves when they do.
+  **The listening role is folded onto one pool bot** (`Receive::PerSource` forwards
+  every speaker into a shared per-side channel owned by the loop), so there's no idle
+  relay bot. A standalone **"Bridge"** bot (the primary account) joins **only** when
+  needed: overflow (present users > pool size), or as the sole ears+voice on a side
+  with no pool bots. `OverflowMixer` mixes overflow into the Bridge voice on a 20 ms
+  clock. Received audio is deduped/echo-suppressed by filtering our own bot ids from
+  the shared channels. Dead bots pruned + reconnected; clean teardown (drains in-flight
+  connects). Tradeoffs: ~1–2 s before a new arrival's bot (or the overflow Bridge)
+  appears; a brief blip on the promoted user when the receiver's user leaves and the
+  role migrates to another pool bot.
+- `discord-voice` / `fluxer-voice` — `Receive::PerSource(Sender)` now forwards to a
+  caller-owned channel (was an internal `recv_source`), so the receiver role can move
+  between bots feeding one stable pipe. `pool::connect_*_pool` take a `Receive`.
 - `fluxer-gateway` — pool bots are excluded from voice-channel head-counts
   (`Gateway::exclude_from_headcount`) so a side reads as "empty" once the humans
   leave; otherwise the pool bots would keep the bridge alive forever.

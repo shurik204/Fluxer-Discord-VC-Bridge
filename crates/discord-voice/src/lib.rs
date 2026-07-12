@@ -36,9 +36,10 @@ use tracing::{debug, info, warn};
 pub enum Receive {
     /// Mix all speakers into one stream (read via [`DiscordVoice::recv_frame`]).
     Mixed(MixStrategy),
-    /// Emit one frame per speaker, tagged with the Discord user id (read via
-    /// [`DiscordVoice::recv_source`]). Used by the primary bot in per-user mode.
-    PerSource,
+    /// Forward one frame per speaker, tagged with the Discord user id, to the given
+    /// channel. The caller owns the receiver, so the "listening" role can move
+    /// between bots feeding one stable pipe.
+    PerSource(mpsc::Sender<(String, AudioFrame)>),
     /// Don't receive at all — playback-only pool bots.
     None,
 }
@@ -51,8 +52,6 @@ pub struct DiscordVoice {
     outgoing: flume::Sender<AudioFrame>,
     /// Mixed audio from Discord speakers (`Receive::Mixed`).
     incoming: Option<mpsc::Receiver<AudioFrame>>,
-    /// Per-speaker `(user_id, frame)` audio (`Receive::PerSource`).
-    incoming_source: Option<mpsc::Receiver<(String, AudioFrame)>>,
     /// False once Songbird's driver disconnects; lets the coordinator drop dead
     /// pool bots. Flips back to true if the driver reconnects.
     connected: Arc<AtomicBool>,
@@ -87,25 +86,22 @@ impl DiscordVoice {
 
         // Inbound: set up receive per the requested mode.
         let mut incoming = None;
-        let mut incoming_source = None;
         match receive {
             Receive::Mixed(strategy) => {
                 let (tx, rx) = mpsc::channel::<AudioFrame>(64);
                 driver.add_global_event(Event::Core(CoreEvent::VoiceTick), VoiceMixer { tx, strategy });
                 incoming = Some(rx);
             }
-            Receive::PerSource => {
+            Receive::PerSource(tx) => {
                 let ssrc_map: Arc<Mutex<HashMap<u32, u64>>> = Arc::new(Mutex::new(HashMap::new()));
                 driver.add_global_event(
                     Event::Core(CoreEvent::SpeakingStateUpdate),
                     SsrcMap(ssrc_map.clone()),
                 );
-                let (tx, rx) = mpsc::channel::<(String, AudioFrame)>(128);
                 driver.add_global_event(
                     Event::Core(CoreEvent::VoiceTick),
                     PerSourceReceiver { tx, ssrc_map },
                 );
-                incoming_source = Some(rx);
             }
             Receive::None => {}
         }
@@ -136,7 +132,6 @@ impl DiscordVoice {
             _driver: driver,
             outgoing: out_tx,
             incoming,
-            incoming_source,
             connected,
             dropped: AtomicU64::new(0),
         })
@@ -166,14 +161,6 @@ impl DiscordVoice {
         }
     }
 
-    /// Await the next per-speaker `(user_id, frame)` (`Receive::PerSource`).
-    /// Never resolves in other modes.
-    pub async fn recv_source(&mut self) -> Option<(String, AudioFrame)> {
-        match &mut self.incoming_source {
-            Some(rx) => rx.recv().await,
-            None => std::future::pending().await,
-        }
-    }
 }
 
 fn nonzero(v: u64, what: &str) -> anyhow::Result<NonZeroU64> {

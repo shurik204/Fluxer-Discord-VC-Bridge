@@ -67,20 +67,22 @@ impl PoolMember {
     }
 }
 
-/// Connect a Fluxer publish-only pool bot to `channel`.
+/// Connect a Fluxer pool bot to `channel`. `receive` is `None` for the usual
+/// publish-only bot, or `PerSource(tx)` to also make it the side's *receiver*
+/// (forwarding Fluxer speakers to `tx`).
 pub async fn connect_fluxer_pool(
     bot: &PoolBot,
     gateway_url: &str,
     guild: &str,
     channel: &str,
+    receive: FluxerReceive,
 ) -> Result<PoolMember> {
     let mut cfg = GatewayConfig::new(gateway_url, bot.token.clone());
     cfg.bot_user_id = Some(bot.user_id.clone());
     let gw = Gateway::connect(cfg).await?;
     gw.wait_ready().await;
     let vc = gw.join_and_get_server(guild, channel).await.context("Fluxer pool bot join")?;
-    let voice = FluxerVoice::connect(&vc.endpoint, &vc.token, Some(bot.user_id.clone()), FluxerReceive::None)
-        .await?;
+    let voice = FluxerVoice::connect(&vc.endpoint, &vc.token, Some(bot.user_id.clone()), receive).await?;
     Ok(PoolMember::Fluxer {
         voice,
         _gw: gw,
@@ -90,12 +92,15 @@ pub async fn connect_fluxer_pool(
     })
 }
 
-/// Connect a Discord play-only pool bot to `channel`.
+/// Connect a Discord pool bot to `channel`. `receive` is `None` for the usual
+/// play-only bot, or `PerSource(tx)` to also make it the side's *receiver*
+/// (forwarding Discord speakers to `tx`).
 pub async fn connect_discord_pool(
     bot: &PoolBot,
     gateway_url: &str,
     guild: &str,
     channel: &str,
+    receive: DiscordReceive,
 ) -> Result<PoolMember> {
     let mut cfg = GatewayConfig::new(gateway_url, bot.token.clone());
     cfg.bot_user_id = Some(bot.user_id.clone());
@@ -110,7 +115,7 @@ pub async fn connect_discord_pool(
         guild.parse().context("guild id must be numeric")?,
         channel.parse().context("channel id must be numeric")?,
         bot.user_id.parse().context("pool bot user id must be numeric")?,
-        DiscordReceive::None,
+        receive,
     )
     .await?;
     Ok(PoolMember::Discord {

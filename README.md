@@ -21,8 +21,10 @@ individual channels.
   speaker is re-voiced by their *own* bot wearing their name and avatar (best-effort),
   tagged with their home side (e.g. `Rune (discord)`), instead of collapsing into one
   mixed relay voice. Bots track who's in the channel: one appears named after each
-  person when they join and leaves when they do. Overflow past the pool (or a user
-  still mid-connect) is mixed into a shared "Bridge" voice — so no audio is ever dropped.
+  person when they join and leaves when they do. One of them quietly does the
+  listening, so a standalone **`Bridge`** bot only appears when it's actually needed —
+  to carry *overflow* (more people than pool bots), and it mixes the extras so no audio
+  is ever dropped.
 - **Name-based auto-discovery** — matches voice channels by name (case-insensitive,
   whitespace-trimmed) across both servers, joining and leaving dynamically as people
   come and go.
@@ -131,13 +133,21 @@ and **Speak**. Configuring *any* pool bot switches the bridge into per-user mode
 
 A pool bot connects **when a person joins** the channel — named + avatared after them
 immediately, not on their first word — and disconnects when they leave, so the bots you
-see mirror who's actually in the channel. A pool of *N* covers any *N* people present at
-once; extra people beyond that (and the ~1–2 s while a new arrival's bot is still
-connecting) are mixed together into one shared **"Bridge"** voice — audio is never
-dropped, they just aren't individually named. The primary bots that always sit in the
-channel (the receivers / shared voice) are named `Bridge` too. Avatars are copied where
-the platform allows it — Discord supports per-guild bot avatars; on Fluxer it's
-attempted and skipped if unsupported.
+see mirror who's actually in the channel. One connected pool bot also does the
+**listening** for that side (it forwards everyone it hears across the bridge), so there's
+no idle relay bot cluttering the channel.
+
+A standalone **`Bridge`** bot only joins when it's genuinely needed:
+
+- **Overflow** — more people talk than you have pool bots. The extras are mixed into the
+  `Bridge` voice (never dropped), and it leaves again once the crowd thins.
+- **A side with no pool bots** — e.g. you set `FLUXER_POOL` but leave `DISCORD_POOL`
+  empty. That side has no pool bot to listen or speak, so its `Bridge` bot stays for the
+  session as the sole ears + voice. Add pool bots there to drop it too.
+
+Sizing: a pool of *N* covers any *N* people present at once. Avatars are copied where the
+platform allows it — Discord supports per-guild bot avatars; on Fluxer it's attempted and
+skipped if unsupported.
 
 ### Mixing strategies
 

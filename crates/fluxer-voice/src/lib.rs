@@ -36,9 +36,10 @@ type Buffers = Arc<Mutex<HashMap<String, SourceBuffer>>>;
 pub enum Receive {
     /// Mix all participants into one stream (read via [`FluxerVoice::recv_frame`]).
     Mixed { strategy: MixStrategy, jitter_frames: usize },
-    /// Emit one frame per participant, tagged with their Fluxer user id (read via
-    /// [`FluxerVoice::recv_source`]).
-    PerSource,
+    /// Forward one frame per participant, tagged with their Fluxer user id, to the
+    /// given channel. The caller owns the receiver, so the "listening" role can
+    /// move between bots feeding one stable pipe.
+    PerSource(mpsc::Sender<(String, AudioFrame)>),
     /// Don't process received audio — publish-only pool bots.
     None,
 }
@@ -49,8 +50,6 @@ pub struct FluxerVoice {
     outgoing: mpsc::Sender<AudioFrame>,
     /// Mixed audio from Fluxer participants (`Receive::Mixed`).
     incoming: Option<mpsc::Receiver<AudioFrame>>,
-    /// Per-participant `(user_id, frame)` audio (`Receive::PerSource`).
-    incoming_source: Option<mpsc::Receiver<(String, AudioFrame)>>,
     /// The LiveKit room; kept alive, and closed explicitly on teardown so the
     /// bot doesn't linger as a ghost participant.
     room: Arc<Room>,
@@ -112,7 +111,6 @@ impl FluxerVoice {
         // (and reconnects) instead of publishing into a dead room.
         let connected = Arc::new(AtomicBool::new(true));
         let mut incoming = None;
-        let mut incoming_source = None;
         match receive {
             Receive::Mixed { strategy, jitter_frames } => {
                 let buffers: Buffers = Arc::new(Mutex::new(HashMap::new()));
@@ -121,10 +119,8 @@ impl FluxerVoice {
                 spawn_mixer(buffers, tx, strategy, connected.clone());
                 incoming = Some(rx);
             }
-            Receive::PerSource => {
-                let (tx, rx) = mpsc::channel::<(String, AudioFrame)>(128);
+            Receive::PerSource(tx) => {
                 spawn_subscriber_per_source(room_events, tx, bot_user_id, connected.clone());
-                incoming_source = Some(rx);
             }
             Receive::None => spawn_drainer(room_events, connected.clone()),
         }
@@ -132,7 +128,6 @@ impl FluxerVoice {
         Ok(Self {
             outgoing: outgoing_tx,
             incoming,
-            incoming_source,
             room,
             connected,
             dropped: AtomicU64::new(0),
@@ -170,15 +165,6 @@ impl FluxerVoice {
     /// Await the next mixed frame (`Receive::Mixed`). Never resolves in other modes.
     pub async fn recv_frame(&mut self) -> Option<AudioFrame> {
         match &mut self.incoming {
-            Some(rx) => rx.recv().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    /// Await the next per-participant `(user_id, frame)` (`Receive::PerSource`).
-    /// Never resolves in other modes.
-    pub async fn recv_source(&mut self) -> Option<(String, AudioFrame)> {
-        match &mut self.incoming_source {
             Some(rx) => rx.recv().await,
             None => std::future::pending().await,
         }
