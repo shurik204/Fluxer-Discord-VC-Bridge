@@ -20,9 +20,9 @@ individual channels.
 - **Per-user identity (optional)** — add extra "pool" bot accounts and each remote
   speaker is re-voiced by their *own* bot wearing their name and avatar (best-effort),
   tagged with their home side (e.g. `Rune (discord)`), instead of collapsing into one
-  mixed relay voice. A departed speaker's bot is reclaimed for the next talker, dropped
-  bots are detected and pruned, and overflow past the pool is mixed into a shared relay
-  voice — so no audio is ever dropped.
+  mixed relay voice. Bots track who's in the channel: one appears named after each
+  person when they join and leaves when they do. Overflow past the pool (or a user
+  still mid-connect) is mixed into a shared "Bridge" voice — so no audio is ever dropped.
 - **Name-based auto-discovery** — matches voice channels by name (case-insensitive,
   whitespace-trimmed) across both servers, joining and leaving dynamically as people
   come and go.
@@ -124,13 +124,15 @@ Add `_2`, `_3`, … to grow either pool; numbering must be contiguous (the scan 
 the first gap). Each pool bot must be a member of the relevant server with **Connect**
 and **Speak**. Configuring *any* pool bot switches the bridge into per-user mode.
 
-A bot is assigned to a speaker on their first word and reclaimed when they leave the
-channel, so a pool of *N* covers any *N* people talking at once. Size each pool for
-your peak concurrent speakers; extra speakers beyond that are mixed together into one
-shared fallback voice (audio is never dropped, they just aren't individually named).
-Each pool bot also copies the speaker's **avatar** where the platform allows it —
-Discord supports per-guild bot avatars; on Fluxer it's attempted and skipped if
-unsupported.
+A pool bot connects **when a person joins** the channel — named + avatared after them
+immediately, not on their first word — and disconnects when they leave, so the bots you
+see mirror who's actually in the channel. A pool of *N* covers any *N* people present at
+once; extra people beyond that (and the ~1–2 s while a new arrival's bot is still
+connecting) are mixed together into one shared **"Bridge"** voice — audio is never
+dropped, they just aren't individually named. The primary bots that always sit in the
+channel (the receivers / shared voice) are named `Bridge` too. Avatars are copied where
+the platform allows it — Discord supports per-guild bot avatars; on Fluxer it's
+attempted and skipped if unsupported.
 
 ### Mixing strategies
 

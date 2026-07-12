@@ -2,19 +2,20 @@
 //!
 //! Instead of collapsing each side to one relay identity, the primary bots
 //! *receive per speaker* and each remote speaker is re-voiced by a dedicated
-//! **pool bot** wearing that speaker's name. A Discord speaker is published into
-//! Fluxer by a Fluxer pool bot; a Fluxer speaker is played into Discord by a
-//! Discord pool bot. When the pool is exhausted, the extra speaker falls back to
-//! the primary bot (a shared voice) so no audio is lost.
+//! **pool bot** wearing that speaker's name and avatar. Pool bots track *who is
+//! in the channel*: one connects (named after the user) when a person joins, and
+//! leaves when they do. Anyone past the pool size — or still mid-connect — falls
+//! back to the primary "Bridge" bot, so no audio is lost.
 //!
 //! ```text
 //! Discord speakers ─PerSource→ [D→F assigner] → Fluxer pool bots (as each user)
-//!                                       └ overflow → primary Fluxer bot
+//!                                       └ overflow → primary Fluxer bot ("Bridge")
 //! Fluxer speakers  ─PerSource→ [F→D assigner] → Discord pool bots (as each user)
-//!                                       └ overflow → primary Discord bot
+//!                                       └ overflow → primary Discord bot ("Bridge")
 //! ```
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -22,6 +23,7 @@ use bridge_core::{mix_into, AudioFrame, MixStrategy, SourceBuffer};
 use discord_voice::{DiscordVoice, Receive as DiscordReceive};
 use fluxer_gateway::Gateway;
 use fluxer_voice::{FluxerVoice, Receive as FluxerReceive};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, PoolBot};
@@ -31,14 +33,16 @@ use crate::pool::{self, PoolMember};
 
 const DISCORD_GATEWAY_DEFAULT: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const EVAL_INTERVAL: Duration = Duration::from_millis(1500);
-/// Cap on how long one pool bot may take to connect, so a single stuck join
-/// (e.g. a missing `VOICE_SERVER_UPDATE`) can't wedge the whole bridge start.
+/// Cap on how long one pool bot may take to connect, so a stuck join (e.g. a
+/// missing `VOICE_SERVER_UPDATE`) frees its credential instead of hanging.
 const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// One audio frame is 20 ms; the overflow mixer runs on that clock.
 const FRAME: Duration = Duration::from_millis(20);
 /// Drop an overflow speaker's buffer after this many idle mixer ticks (~100 ms
 /// with no new frames) so stopped/departed speakers don't linger.
 const OVERFLOW_IDLE_TICKS: u8 = 5;
+/// Nickname to give the always-present primary (receiver / shared-fallback) bots.
+const PRIMARY_NAME: &str = "Bridge";
 
 /// Mixes the audio of speakers who overflowed the pool into one stream for the
 /// shared fallback bot, on a steady 20 ms tick — so two overflow speakers don't
@@ -104,167 +108,203 @@ fn decorated_nick(name: &str, source_label: &str) -> String {
     format!("{base}{suffix}")
 }
 
-/// Routes one platform's per-speaker audio onto pool bots, one bot per speaker,
-/// falling back to `overflow` when the pool is spent. Owned by the bridge loop
-/// (single task), so no locking is needed.
-struct Assigner {
-    /// Connected-but-unassigned pool bots.
-    available: VecDeque<PoolMember>,
-    /// Speaker id → the pool bot currently voicing them.
-    assigned: HashMap<String, PoolMember>,
-    /// REST client for name lookups + nickname sets.
+/// Which side's pool this manages (picks the connect routine).
+#[derive(Clone, Copy)]
+enum PoolKind {
+    Fluxer,
+    Discord,
+}
+
+/// Everything a background task needs to connect one pool bot and dress it up as
+/// the user it will voice. Shared (`Arc`) across connect tasks.
+struct PoolCtx {
+    kind: PoolKind,
+    gateway_url: String,
+    guild: String,
+    channel: String,
     client: reqwest::Client,
-    /// API base + token used to look up the *speaker's* display name (the source
-    /// platform: Discord for D→F, Fluxer for F→D).
+    /// Source-platform API + token, to look up the *speaker's* profile.
     fetch_api: &'static str,
     fetch_token: String,
-    /// The speaker's home platform (`"discord"`/`"fluxer"`), appended to the pool
-    /// bot's nickname so viewers know which side the person is bridged from.
+    /// The speaker's home platform tag appended to the nickname.
     source_label: &'static str,
 }
 
-impl Assigner {
-    fn new(
-        available: Vec<PoolMember>,
-        client: reqwest::Client,
-        fetch_api: &'static str,
-        fetch_token: String,
-        source_label: &'static str,
-    ) -> Self {
-        Self {
-            available: available.into(),
-            assigned: HashMap::new(),
-            client,
-            fetch_api,
-            fetch_token,
-            source_label,
-        }
-    }
+/// Result of a background connect attempt, delivered back to the bridge loop.
+struct Ready {
+    user: String,
+    cred: PoolBot,
+    /// `Some` on success; `None` if the connect failed (credential is reusable).
+    member: Option<PoolMember>,
+}
 
-    /// Send one frame as `user`. Returns `Some(frame)` if the pool is exhausted
-    /// and the caller should route it to the shared fallback bot instead.
-    async fn route(&mut self, user: &str, frame: AudioFrame) -> Option<AudioFrame> {
-        if let Some(bot) = self.assigned.get(user) {
-            bot.send_frame(frame).await;
-            return None;
+/// Connect one pool bot and set its nickname + avatar to match `user`. The
+/// identity steps are best-effort — audio flows even if they fail.
+async fn connect_and_dress(ctx: &PoolCtx, cred: &PoolBot, user: &str) -> Result<PoolMember> {
+    let connect = async {
+        match ctx.kind {
+            PoolKind::Fluxer => {
+                pool::connect_fluxer_pool(cred, &ctx.gateway_url, &ctx.guild, &ctx.channel).await
+            }
+            PoolKind::Discord => {
+                pool::connect_discord_pool(cred, &ctx.gateway_url, &ctx.guild, &ctx.channel).await
+            }
         }
-        let Some(bot) = self.available.pop_front() else {
-            return Some(frame); // overflow → fallback
-        };
-        self.spawn_rename(user, &bot);
-        bot.send_frame(frame).await;
-        self.assigned.insert(user.to_string(), bot);
-        None
-    }
+    };
+    let member = tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| anyhow!("pool bot join timed out"))??;
 
-    /// Dress the pool bot up as the speaker — nickname (always) and avatar
-    /// (best-effort) — off the hot path. Failures just leave the bot's own
-    /// identity; audio still flows.
-    fn spawn_rename(&self, user: &str, bot: &PoolMember) {
-        let (api, token, guild, bot_id) = bot.nick_target();
-        let (client, fetch_api, fetch_token, uid, label) = (
-            self.client.clone(),
-            self.fetch_api,
-            self.fetch_token.clone(),
-            user.to_string(),
-            self.source_label,
-        );
-        tokio::spawn(async move {
-            let profile = match nick::fetch_user_profile(&client, fetch_api, &fetch_token, &uid).await {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(user = %uid, error = %e, "could not fetch speaker profile; leaving bot identity");
-                    return;
-                }
-            };
-            let nickname = decorated_nick(&profile.name, label);
-            match nick::set_nickname(&client, api, &token, &guild, &bot_id, &nickname).await {
-                Ok(()) => info!(user = %uid, nick = %nickname, "pool bot now voicing user"),
-                Err(e) => {
-                    warn!(user = %uid, nick = %nickname, error = %e, "could not set pool bot nickname")
-                }
+    match nick::fetch_user_profile(&ctx.client, ctx.fetch_api, &ctx.fetch_token, user).await {
+        Ok(profile) => {
+            let (api, token, guild, bot_id) = member.nick_target();
+            let nickname = decorated_nick(&profile.name, ctx.source_label);
+            match nick::set_nickname(&ctx.client, api, &token, &guild, &bot_id, &nickname).await {
+                Ok(()) => info!(%user, nick = %nickname, "pool bot now voicing user"),
+                Err(e) => warn!(%user, nick = %nickname, error = %e, "could not set pool bot nickname"),
             }
             // Avatar needs the @me member route; Discord supports it for bots,
-            // Fluxer is unverified — so this is strictly best-effort.
+            // Fluxer is unverified — strictly best-effort.
             if let Some(hash) = profile.avatar_hash {
-                match nick::set_guild_avatar_from(&client, fetch_api, api, &token, &guild, &uid, &hash)
+                match nick::set_guild_avatar_from(&ctx.client, ctx.fetch_api, api, &token, &guild, user, &hash)
                     .await
                 {
-                    Ok(()) => debug!(user = %uid, "pool bot avatar set to match user"),
-                    Err(e) => debug!(user = %uid, error = %e, "avatar copy skipped (best-effort)"),
+                    Ok(()) => debug!(%user, "pool bot avatar set to match user"),
+                    Err(e) => debug!(%user, error = %e, "avatar copy skipped (best-effort)"),
                 }
             }
-        });
+        }
+        Err(e) => warn!(%user, error = %e, "could not fetch speaker profile; leaving bot identity"),
+    }
+    Ok(member)
+}
+
+/// Keeps one side's pool bots in step with who is in the channel: a bot connects
+/// (named after the user) when someone is present, and leaves when they do.
+/// Owned by the bridge loop (single task), so no locking is needed.
+struct Assigner {
+    ctx: Arc<PoolCtx>,
+    /// Unused credentials, available to connect.
+    idle: VecDeque<PoolBot>,
+    /// Present user → their connected pool bot (and the credential it uses).
+    assigned: HashMap<String, (PoolMember, PoolBot)>,
+    /// Users with a connect in flight (don't start a second).
+    connecting: HashSet<String>,
+    ready_tx: mpsc::Sender<Ready>,
+    ready_rx: mpsc::Receiver<Ready>,
+}
+
+impl Assigner {
+    fn new(creds: Vec<PoolBot>, ctx: PoolCtx) -> Self {
+        let (ready_tx, ready_rx) = mpsc::channel(16);
+        Self {
+            ctx: Arc::new(ctx),
+            idle: creds.into(),
+            assigned: HashMap::new(),
+            connecting: HashSet::new(),
+            ready_tx,
+            ready_rx,
+        }
     }
 
-    /// Drop any pool bot whose voice connection has died — assigned bots (their
-    /// speaker will reassign or fall back) and idle ones alike — so we never keep
-    /// routing audio into a dead connection. The pool shrinks for the rest of the
-    /// session; a full rebuild (on gateway drop) restores it.
-    async fn prune_dead(&mut self) {
-        let dead: Vec<String> =
-            self.assigned.iter().filter(|(_, b)| !b.is_connected()).map(|(k, _)| k.clone()).collect();
-        for user in dead {
-            if let Some(bot) = self.assigned.remove(&user) {
-                warn!(%user, "pool bot lost its connection — dropping");
-                bot.close().await;
-            }
-        }
-        let mut alive = VecDeque::with_capacity(self.available.len());
-        while let Some(bot) = self.available.pop_front() {
-            if bot.is_connected() {
-                alive.push_back(bot);
-            } else {
-                warn!("idle pool bot lost its connection — dropping");
-                bot.close().await;
-            }
-        }
-        self.available = alive;
-    }
-
-    /// Return to the pool any bot whose speaker is no longer in the channel, so
-    /// their slot (and name) can be reused. Also drops stale keys that never map
-    /// to a present user (e.g. transient `ssrc:<n>` tags). The freed bot stays
-    /// connected and silent until reassigned — its nickname is reset on reuse.
-    fn release_absent(&mut self, present: &HashSet<String>) {
+    /// Reconcile the pool with who's in the channel: disconnect bots whose user
+    /// left, and connect a bot for anyone newly present while credentials remain.
+    fn sync_presence(&mut self, present: &HashSet<String>) {
         let gone: Vec<String> =
             self.assigned.keys().filter(|u| !present.contains(*u)).cloned().collect();
         for user in gone {
-            if let Some(bot) = self.assigned.remove(&user) {
-                info!(%user, "speaker left — returning pool bot to the pool");
-                self.available.push_back(bot);
+            if let Some((member, cred)) = self.assigned.remove(&user) {
+                info!(%user, "user left the channel — pool bot leaving");
+                tokio::spawn(async move { member.close().await });
+                self.idle.push_back(cred);
+            }
+        }
+        for user in present {
+            if self.assigned.contains_key(user) || self.connecting.contains(user) {
+                continue;
+            }
+            let Some(cred) = self.idle.pop_front() else { break }; // pool full
+            self.connecting.insert(user.clone());
+            self.spawn_connect(user.clone(), cred);
+        }
+    }
+
+    fn spawn_connect(&self, user: String, cred: PoolBot) {
+        let (ctx, tx) = (self.ctx.clone(), self.ready_tx.clone());
+        tokio::spawn(async move {
+            let member = match connect_and_dress(&ctx, &cred, &user).await {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    warn!(%user, error = %e, "pool bot failed to join; freeing its slot");
+                    None
+                }
+            };
+            let _ = tx.send(Ready { user, cred, member }).await;
+        });
+    }
+
+    /// Take the result of a background connect.
+    fn on_ready(&mut self, ready: Ready) {
+        self.connecting.remove(&ready.user);
+        match ready.member {
+            Some(member) => {
+                self.assigned.insert(ready.user, (member, ready.cred));
+            }
+            None => self.idle.push_back(ready.cred),
+        }
+    }
+
+    /// Send one frame as `user`; `Some(frame)` back means route to the fallback
+    /// (the user has no bot yet — mid-connect or pool full).
+    async fn route(&self, user: &str, frame: AudioFrame) -> Option<AudioFrame> {
+        match self.assigned.get(user) {
+            Some((member, _)) => {
+                member.send_frame(frame).await;
+                None
+            }
+            None => Some(frame),
+        }
+    }
+
+    /// Drop any assigned bot whose connection died; its credential returns to the
+    /// pool and the next `sync_presence` reconnects it (the user is still there).
+    async fn prune_dead(&mut self) {
+        let dead: Vec<String> = self
+            .assigned
+            .iter()
+            .filter(|(_, (m, _))| !m.is_connected())
+            .map(|(u, _)| u.clone())
+            .collect();
+        for user in dead {
+            if let Some((member, cred)) = self.assigned.remove(&user) {
+                warn!(%user, "pool bot lost its connection — dropping");
+                member.close().await;
+                self.idle.push_back(cred);
             }
         }
     }
 
-    /// Leave voice on every bot this assigner owns.
-    async fn close_all(self) {
-        for (_, bot) in self.assigned {
-            bot.close().await;
+    /// Leave voice on every bot, including any that finished connecting after the
+    /// loop ended (drained from the ready channel) so none linger as ghosts.
+    async fn close_all(mut self) {
+        for (_, (member, _)) in self.assigned.drain() {
+            member.close().await;
         }
-        for bot in self.available {
-            bot.close().await;
+        self.ready_rx.close();
+        while let Some(ready) = self.ready_rx.recv().await {
+            if let Some(member) = ready.member {
+                member.close().await;
+            }
         }
     }
 }
 
-/// Connect a set of pool bots to a channel, best-effort. Bots that fail to
-/// connect are logged and skipped; the caller degrades to the shared fallback.
-async fn connect_pool<F, Fut>(bots: &[PoolBot], side: &str, connect: F) -> Vec<PoolMember>
-where
-    F: Fn(PoolBot) -> Fut,
-    Fut: std::future::Future<Output = Result<PoolMember>>,
-{
-    let mut connected = Vec::new();
-    for bot in bots {
-        match tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect(bot.clone())).await {
-            Ok(Ok(member)) => connected.push(member),
-            Ok(Err(e)) => warn!(side, id = %bot.user_id, error = %e, "pool bot failed to join; skipping"),
-            Err(_) => warn!(side, id = %bot.user_id, "pool bot join timed out; skipping"),
-        }
+/// Best-effort: give a primary bot the shared "Bridge" identity so it isn't a
+/// bare account sitting in the channel.
+async fn name_primary(client: &reqwest::Client, api: &str, token: &str, guild: &str, bot_id: &str) {
+    if let Err(e) = nick::set_nickname(client, api, token, guild, bot_id, PRIMARY_NAME).await {
+        debug!(error = %e, "could not name primary bot (best-effort)");
     }
-    info!(side, connected = connected.len(), configured = bots.len(), "pool bots ready");
-    connected
 }
 
 /// Per-user variant of `bridge_pair`: primaries receive per-speaker and pool
@@ -289,13 +329,12 @@ pub async fn bridge_pair_per_user(
         .await
         .context("joining Discord voice")?;
     let session_id = dvc.session_id.clone().context("Discord voice had no session_id")?;
-    let d_user_id = dvc
+    let d_self_id = dvc
         .user_id
         .clone()
         .or_else(|| cfg.value("DISCORD_APPLICATION_ID"))
-        .context("need bot user id: READY had none and DISCORD_APPLICATION_ID is unset")?
-        .parse::<u64>()
-        .context("bot user id must be numeric")?;
+        .context("need bot user id: READY had none and DISCORD_APPLICATION_ID is unset")?;
+    let d_user_id = d_self_id.parse::<u64>().context("bot user id must be numeric")?;
     let mut discord = DiscordVoice::connect(
         &dvc.endpoint,
         &dvc.token,
@@ -308,6 +347,7 @@ pub async fn bridge_pair_per_user(
     .await?;
 
     // ── Primary Fluxer leg (receives per speaker; publishes D→F overflow) ─────
+    let f_self_id = cfg.value("FLUXER_APPLICATION_ID").unwrap_or_default();
     let fvc = fluxer_gw
         .join_and_get_server(f_guild, &pair.fluxer_channel)
         .await
@@ -320,11 +360,17 @@ pub async fn bridge_pair_per_user(
     )
     .await?;
 
-    // ── Pool bots ─────────────────────────────────────────────────────────────
+    // Name the always-present primaries so they read as the bridge, not a random
+    // bot account (they carry the shared fallback voice).
+    name_primary(&client, nick::DISCORD_API, &d_token, d_guild, &d_self_id).await;
+    if !f_self_id.is_empty() {
+        name_primary(&client, nick::FLUXER_API, &f_token, f_guild, &f_self_id).await;
+    }
+
+    // ── Pool credentials ──────────────────────────────────────────────────────
     let (fluxer_bots, discord_bots) = (cfg.fluxer_pool(), cfg.discord_pool());
     // Pool bots publish/play *into* the same channels the primaries receive from,
     // so the primaries would otherwise hear them and loop the audio straight back.
-    // Exclude every pool bot's own id from each primary's per-source reception.
     let f_pool_ids: HashSet<String> = fluxer_bots.iter().map(|b| b.user_id.clone()).collect();
     let d_pool_ids: HashSet<String> = discord_bots.iter().map(|b| b.user_id.clone()).collect();
     // Pool bots sit in the channel too; keep them out of the human head-count or
@@ -332,30 +378,48 @@ pub async fn bridge_pair_per_user(
     discord_gw.exclude_from_headcount(d_pool_ids.iter().cloned());
     fluxer_gw.exclude_from_headcount(f_pool_ids.iter().cloned());
 
-    let (d_channel, f_channel) = (pair.discord_channel.clone(), pair.fluxer_channel.clone());
-    let fluxer_pool = connect_pool(&fluxer_bots, "fluxer", |bot| {
-        let (url, guild, channel) = (f_url.clone(), f_guild.to_string(), f_channel.clone());
-        async move { pool::connect_fluxer_pool(&bot, &url, &guild, &channel).await }
-    })
-    .await;
-    let discord_pool = connect_pool(&discord_bots, "discord", |bot| {
-        let (url, guild, channel) = (d_url.clone(), d_guild.to_string(), d_channel.clone());
-        async move { pool::connect_discord_pool(&bot, &url, &guild, &channel).await }
-    })
-    .await;
+    // Ids to strip from raw occupancy to get the *humans* who should get a bot:
+    // every bot on that side (this side's primary + its pool bots).
+    let mut d_exclude = d_pool_ids.clone();
+    d_exclude.insert(d_self_id.clone());
+    let mut f_exclude = f_pool_ids.clone();
+    f_exclude.insert(f_self_id.clone());
 
     // D→F: Discord speakers voiced by Fluxer pool bots (names looked up on Discord).
-    let mut df = Assigner::new(fluxer_pool, client.clone(), nick::DISCORD_API, d_token, "discord");
+    let mut df = Assigner::new(
+        fluxer_bots,
+        PoolCtx {
+            kind: PoolKind::Fluxer,
+            gateway_url: f_url.clone(),
+            guild: f_guild.to_string(),
+            channel: pair.fluxer_channel.clone(),
+            client: client.clone(),
+            fetch_api: nick::DISCORD_API,
+            fetch_token: d_token,
+            source_label: "discord",
+        },
+    );
     // F→D: Fluxer speakers voiced by Discord pool bots (names looked up on Fluxer).
-    let mut fd = Assigner::new(discord_pool, client.clone(), nick::FLUXER_API, f_token, "fluxer");
+    let mut fd = Assigner::new(
+        discord_bots,
+        PoolCtx {
+            kind: PoolKind::Discord,
+            gateway_url: d_url,
+            guild: d_guild.to_string(),
+            channel: pair.discord_channel.clone(),
+            client: client.clone(),
+            fetch_api: nick::FLUXER_API,
+            fetch_token: f_token,
+            source_label: "fluxer",
+        },
+    );
 
-    info!("per-user bridge live — remote speakers appear under their own names");
+    info!("per-user bridge live — pool bots track who's in the channel");
 
-    // Overflow (more speakers than pool bots) is mixed into the shared fallback
-    // bot on a 20 ms clock, so simultaneous overflow speakers don't overwrite
-    // each other on the single fallback voice. Always soft-clip here regardless
-    // of the configured strategy: this is a forced sum of several people onto one
-    // voice, so it should never hard-clip.
+    // Overflow (more speakers than pool bots, or still mid-connect) is mixed into
+    // the shared fallback bot on a 20 ms clock so simultaneous overflow speakers
+    // don't overwrite each other. Always soft-clip: it's a forced sum onto one
+    // voice, so it should never hard-clip regardless of the configured strategy.
     let mut overflow_to_fluxer = OverflowMixer::new(MixStrategy::SoftClip, cfg.jitter_frames);
     let mut overflow_to_discord = OverflowMixer::new(MixStrategy::SoftClip, cfg.jitter_frames);
     let mut mix_tick = tokio::time::interval(FRAME);
@@ -370,8 +434,7 @@ pub async fn bridge_pair_per_user(
                 // Skip our own Discord pool bots (they're replaying Fluxer audio;
                 // routing them back into Fluxer would echo).
                 Some((user, _)) if d_pool_ids.contains(&user) => {}
-                // SSRC not yet mapped to a user id — don't spin up a mis-keyed pool
-                // bot (and a doomed name lookup); relay via the shared fallback
+                // SSRC not yet mapped to a user id — relay via the shared fallback
                 // until the speaking-state update arrives (usually within a tick).
                 Some((user, frame)) if user.starts_with("ssrc:") => {
                     overflow_to_fluxer.push(&user, frame);
@@ -393,6 +456,12 @@ pub async fn bridge_pair_per_user(
                 }
                 None => break Ok(()),
             },
+            ready = df.ready_rx.recv() => {
+                if let Some(r) = ready { df.on_ready(r); }
+            }
+            ready = fd.ready_rx.recv() => {
+                if let Some(r) = ready { fd.on_ready(r); }
+            }
             _ = mix_tick.tick() => {
                 if let Some(frame) = overflow_to_fluxer.pull_mixed() {
                     fluxer.send_frame(frame).await;
@@ -405,17 +474,22 @@ pub async fn bridge_pair_per_user(
                 if discord_gw.is_closed() || fluxer_gw.is_closed() {
                     break Err(anyhow!("gateway disconnected during bridge"));
                 }
-                // Reclaim pool bots whose speaker has left, so their slot + name
-                // can be reused by whoever talks next.
-                let d_present: HashSet<String> =
-                    discord_gw.channel_occupants(d_guild, &pair.discord_channel).into_iter().collect();
-                let f_present: HashSet<String> =
-                    fluxer_gw.channel_occupants(f_guild, &pair.fluxer_channel).into_iter().collect();
-                df.release_absent(&d_present);
-                fd.release_absent(&f_present);
-                // Drop any pool bots whose voice connection has died.
+                // Match the pools to who's actually in each channel: connect bots
+                // for new arrivals, disconnect bots whose user left.
+                let d_present: HashSet<String> = discord_gw
+                    .channel_occupants(d_guild, &pair.discord_channel)
+                    .into_iter()
+                    .filter(|u| !d_exclude.contains(u))
+                    .collect();
+                let f_present: HashSet<String> = fluxer_gw
+                    .channel_occupants(f_guild, &pair.fluxer_channel)
+                    .into_iter()
+                    .filter(|u| !f_exclude.contains(u))
+                    .collect();
                 df.prune_dead().await;
                 fd.prune_dead().await;
+                df.sync_presence(&d_present);
+                fd.sync_presence(&f_present);
 
                 let d_humans = humans_in(discord_gw, d_guild, &pair.discord_channel);
                 let f_humans = humans_in(fluxer_gw, f_guild, &pair.fluxer_channel);

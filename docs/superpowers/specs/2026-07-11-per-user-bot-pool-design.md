@@ -22,12 +22,15 @@ constraints).
 - Per-source receive on both legs (`Receive::PerSource` in `discord-voice` /
   `fluxer-voice`); pool bots run `Receive::None` (publish/play only).
 - `pool.rs` — `PoolMember` + `connect_{fluxer,discord}_pool`.
-- `per_user.rs` — `Assigner` (one pool bot per speaker; name + avatar set over REST
-  off the hot path; bots reclaimed when a speaker leaves; dead bots pruned), plus
-  feedback-loop exclusion of pool bot ids from the primaries' reception, and an
-  `OverflowMixer` that mixes speakers past the pool into the shared fallback voice on
-  a 20 ms clock (so simultaneous overflow speakers don't overwrite each other).
-  Clean teardown of all pool bots on empty/exit.
+- `per_user.rs` — `Assigner` tracks channel **presence**: a pool bot connects on
+  demand when a user joins (named + avatared after them right away), and disconnects
+  when they leave; credentials return to the pool. Dead bots are pruned and
+  reconnected. Plus feedback-loop exclusion of pool bot ids from the primaries'
+  reception, and an `OverflowMixer` that mixes speakers past the pool (or mid-connect)
+  into the shared fallback voice on a 20 ms clock. The always-present primary bots are
+  named "Bridge". Clean teardown (incl. draining in-flight connects) on empty/exit.
+  Tradeoff: ~1–2 s connect latency before a new arrival's bot appears (their audio
+  falls back to "Bridge" until then).
 - `fluxer-gateway` — pool bots are excluded from voice-channel head-counts
   (`Gateway::exclude_from_headcount`) so a side reads as "empty" once the humans
   leave; otherwise the pool bots would keep the bridge alive forever.
