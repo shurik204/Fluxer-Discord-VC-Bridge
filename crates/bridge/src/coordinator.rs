@@ -46,7 +46,14 @@ pub async fn run(cfg: &Config) -> Result<()> {
     if discord.is_closed() || fluxer.is_closed() {
         bail!("a gateway closed before its guild snapshot arrived");
     }
-    info!("both guilds ready — watching for name-matched, populated voice channels");
+    // Per-user mode (each remote speaker re-voiced by their own pool bot) is
+    // enabled whenever any pool bots are configured; otherwise each side is
+    // mixed down to one relay identity.
+    let per_user_mode = !cfg.discord_pool().is_empty() || !cfg.fluxer_pool().is_empty();
+    info!(
+        per_user_mode,
+        "both guilds ready — watching for name-matched, populated voice channels"
+    );
 
     loop {
         if discord.is_closed() || fluxer.is_closed() {
@@ -60,9 +67,15 @@ pub async fn run(cfg: &Config) -> Result<()> {
                     fluxer_channel = %pair.fluxer_channel,
                     "matched channel populated on both sides — bridging"
                 );
-                if let Err(e) =
+                let session = if per_user_mode {
+                    crate::per_user::bridge_pair_per_user(
+                        cfg, &discord, &d_guild, &fluxer, &f_guild, &pair,
+                    )
+                    .await
+                } else {
                     bridge_pair(cfg, &discord, &d_guild, &fluxer, &f_guild, &pair).await
-                {
+                };
+                if let Err(e) = session {
                     error!(error = %e, name = %pair.name, "bridge session error");
                 }
                 info!(name = %pair.name, "bridge ended — back to watching");
@@ -82,10 +95,10 @@ pub async fn run(cfg: &Config) -> Result<()> {
 }
 
 /// A name-matched pair of voice channels to bridge.
-struct Pair {
-    name: String,
-    discord_channel: String,
-    fluxer_channel: String,
+pub(crate) struct Pair {
+    pub(crate) name: String,
+    pub(crate) discord_channel: String,
+    pub(crate) fluxer_channel: String,
 }
 
 /// Case-insensitive, whitespace-trimmed name key.
@@ -205,6 +218,6 @@ async fn bridge_pair(
     result
 }
 
-fn humans_in(gw: &Gateway, guild: &str, channel: &str) -> usize {
+pub(crate) fn humans_in(gw: &Gateway, guild: &str, channel: &str) -> usize {
     gw.voice_channels(guild).into_iter().find(|c| c.id == channel).map_or(0, |c| c.humans)
 }

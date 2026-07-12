@@ -9,6 +9,8 @@
 mod config;
 mod coordinator;
 mod nick;
+mod per_user;
+mod pool;
 mod supervisor;
 
 use config::Config;

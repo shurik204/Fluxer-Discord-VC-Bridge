@@ -38,3 +38,29 @@ pub async fn set_nickname(
     }
     Ok(())
 }
+
+/// Fetch a user's display name (`global_name`/`display_name` if set, else
+/// `username`) via `GET /users/{id}`. No privileged intent needed.
+pub async fn fetch_username(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    user_id: &str,
+) -> Result<String> {
+    let resp = client
+        .get(format!("{api_base}/users/{user_id}"))
+        .header("Authorization", format!("Bot {token}"))
+        .send()
+        .await
+        .context("fetching user")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("fetch user failed: HTTP {}", resp.status());
+    }
+    let v: serde_json::Value = resp.json().await.context("parsing user")?;
+    let name = ["global_name", "display_name", "username"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_str()).filter(|s| !s.is_empty()))
+        .unwrap_or("user")
+        .to_string();
+    Ok(name)
+}
