@@ -89,6 +89,11 @@ shows which settings are present — with secrets hidden — without connecting.
 To bridge a conversation, create a voice channel with the **same name** on both
 servers (e.g. `General`), put someone in each, and the bot joins both automatically.
 
+**Stopping:** press `Ctrl-C` (or close the console window). The bridge catches the
+signal and leaves every voice channel — sending the leave and closing the LiveKit
+rooms — before exiting, so no bots are left lingering. On Windows the OS grants only a
+few seconds on a window close, so teardown is bounded; `Ctrl-C` is the most reliable.
+
 ## Configuration
 
 Everything is set through environment variables in `.env` (see `.env.example` for

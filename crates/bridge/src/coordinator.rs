@@ -21,8 +21,9 @@ const DISCORD_GATEWAY_DEFAULT: &str = "wss://gateway.discord.gg/?v=10&encoding=j
 /// Re-evaluation cadence when nothing else wakes us.
 const EVAL_INTERVAL: Duration = Duration::from_millis(1500);
 
-/// Connect both gateways and run the watch/bridge loop until a gateway drops.
-pub async fn run(cfg: &Config) -> Result<()> {
+/// Connect both gateways and run the watch/bridge loop until a gateway drops or
+/// shutdown is requested.
+pub async fn run(cfg: &Config, mut signal: crate::shutdown::Signal) -> Result<()> {
     let d_url = cfg.value("DISCORD_GATEWAY_URL").unwrap_or_else(|| DISCORD_GATEWAY_DEFAULT.into());
     let d_token = cfg.value("DISCORD_BOT_TOKEN").context("DISCORD_BOT_TOKEN is required")?;
     let d_guild = cfg.value("DISCORD_GUILD_ID").context("DISCORD_GUILD_ID is required")?;
@@ -69,14 +70,19 @@ pub async fn run(cfg: &Config) -> Result<()> {
                 );
                 let session = if per_user_mode {
                     crate::per_user::bridge_pair_per_user(
-                        cfg, &discord, &d_guild, &fluxer, &f_guild, &pair,
+                        cfg, &discord, &d_guild, &fluxer, &f_guild, &pair, signal.clone(),
                     )
                     .await
                 } else {
-                    bridge_pair(cfg, &discord, &d_guild, &fluxer, &f_guild, &pair).await
+                    bridge_pair(cfg, &discord, &d_guild, &fluxer, &f_guild, &pair, signal.clone())
+                        .await
                 };
                 if let Err(e) = session {
                     error!(error = %e, name = %pair.name, "bridge session error");
+                }
+                // A shutdown request ends the session; stop rather than re-watch.
+                if *signal.borrow() {
+                    return Ok(());
                 }
                 info!(name = %pair.name, "bridge ended — back to watching");
                 // Brief cooldown so a persistently-failing leg can't hot-loop.
@@ -88,6 +94,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
                     _ = discord.changed() => {}
                     _ = fluxer.changed() => {}
                     _ = tokio::time::sleep(EVAL_INTERVAL) => {}
+                    _ = crate::shutdown::cancelled(&mut signal) => return Ok(()),
                 }
             }
         }
@@ -138,6 +145,7 @@ async fn bridge_pair(
     fluxer_gw: &Gateway,
     f_guild: &str,
     pair: &Pair,
+    mut signal: crate::shutdown::Signal,
 ) -> Result<()> {
     let strategy = cfg.mix_strategy;
 
@@ -195,6 +203,10 @@ async fn bridge_pair(
                 Some(frame) => discord.send_frame(frame),
                 None => break Ok(()),
             },
+            _ = crate::shutdown::cancelled(&mut signal) => {
+                info!("shutdown — tearing down bridge");
+                break Ok(());
+            }
             _ = check.tick() => {
                 if discord_gw.is_closed() || fluxer_gw.is_closed() {
                     break Err(anyhow!("gateway disconnected during bridge"));

@@ -286,15 +286,20 @@ impl Assigner {
 
     /// Leave voice on every bot, including any that finished connecting after the
     /// loop ended (drained from the ready channel) so none linger as ghosts.
+    /// Closes concurrently so teardown fits inside the shutdown grace window.
     async fn close_all(mut self) {
-        for (_, (member, _)) in self.assigned.drain() {
-            member.close().await;
-        }
+        let mut members: Vec<PoolMember> =
+            self.assigned.drain().map(|(_, (member, _))| member).collect();
         self.ready_rx.close();
         while let Some(ready) = self.ready_rx.recv().await {
             if let Some(member) = ready.member {
-                member.close().await;
+                members.push(member);
             }
+        }
+        let handles: Vec<_> =
+            members.into_iter().map(|m| tokio::spawn(async move { m.close().await })).collect();
+        for handle in handles {
+            let _ = handle.await;
         }
     }
 }
@@ -316,6 +321,7 @@ pub async fn bridge_pair_per_user(
     fluxer_gw: &Gateway,
     f_guild: &str,
     pair: &Pair,
+    mut signal: crate::shutdown::Signal,
 ) -> Result<()> {
     let d_url = cfg.value("DISCORD_GATEWAY_URL").unwrap_or_else(|| DISCORD_GATEWAY_DEFAULT.into());
     let f_url = cfg.value("FLUXER_GATEWAY_URL").context("FLUXER_GATEWAY_URL is required")?;
@@ -461,6 +467,10 @@ pub async fn bridge_pair_per_user(
             }
             ready = fd.ready_rx.recv() => {
                 if let Some(r) = ready { fd.on_ready(r); }
+            }
+            _ = crate::shutdown::cancelled(&mut signal) => {
+                info!("shutdown — tearing down per-user bridge");
+                break Ok(());
             }
             _ = mix_tick.tick() => {
                 if let Some(frame) = overflow_to_fluxer.pull_mixed() {

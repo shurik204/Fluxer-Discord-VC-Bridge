@@ -6,22 +6,34 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 
-/// Run the coordinator forever, reconnecting whenever the gateways drop.
-pub async fn run(cfg: &Config) {
+/// Run the coordinator forever, reconnecting whenever the gateways drop, until
+/// `signal` requests shutdown.
+pub async fn run(cfg: &Config, mut signal: crate::shutdown::Signal) {
     let mut attempt: u32 = 0;
     loop {
-        match crate::coordinator::run(cfg).await {
+        if *signal.borrow() {
+            return;
+        }
+        match crate::coordinator::run(cfg, signal.clone()).await {
             Ok(()) => {
                 attempt = 0; // a clean exit resets the backoff
                 warn!("coordinator exited");
             }
             Err(e) => error!(error = %e, "coordinator failed"),
         }
+        // The coordinator returns on shutdown (after tearing the bridge down).
+        if *signal.borrow() {
+            return;
+        }
 
         attempt += 1;
         let wait = backoff(attempt);
         warn!(attempt, wait_secs = wait.as_secs(), "reconnecting gateways after backoff");
-        tokio::time::sleep(wait).await;
+        // Wait out the backoff, but wake immediately if asked to shut down.
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = crate::shutdown::cancelled(&mut signal) => return,
+        }
     }
 }
 

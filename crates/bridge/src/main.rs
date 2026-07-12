@@ -11,7 +11,10 @@ mod coordinator;
 mod nick;
 mod per_user;
 mod pool;
+mod shutdown;
 mod supervisor;
+
+use std::time::Duration;
 
 use config::Config;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -68,13 +71,59 @@ fn run_app() -> anyhow::Result<()> {
 
     runtime.block_on(async {
         supervisor::announce();
-        // Run until Ctrl-C; the supervisor otherwise reconnects forever.
+        let (trigger, signal) = shutdown::channel();
+        let supervisor = supervisor::run(&cfg, signal);
+        tokio::pin!(supervisor);
         tokio::select! {
-            _ = supervisor::run(&cfg) => {}
-            _ = tokio::signal::ctrl_c() => tracing::info!("shutdown requested; exiting"),
+            // Supervisor exited on its own (shouldn't normally happen).
+            _ = &mut supervisor => {}
+            // OS asked us to stop: request a graceful teardown and wait for it,
+            // bounded — a hung leg must not block exit, and on a console-window
+            // close Windows only grants a few seconds before it force-kills.
+            _ = shutdown_signal() => {
+                tracing::info!("shutdown requested — leaving voice channels…");
+                let _ = trigger.send(true);
+                match tokio::time::timeout(SHUTDOWN_GRACE, supervisor).await {
+                    Ok(()) => tracing::info!("left voice cleanly; exiting"),
+                    Err(_) => tracing::warn!("clean shutdown timed out; exiting anyway"),
+                }
+            }
         }
     });
     Ok(())
+}
+
+/// How long to wait for a graceful teardown before exiting regardless. Kept
+/// under Windows' ~5 s console-close grace so we exit before it force-kills.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
+
+/// Resolve when the OS asks the process to stop. On Windows this covers Ctrl-C
+/// **and** the console window closing / logoff / system shutdown — `ctrl_c`
+/// alone does not catch a window close, which is why bots used to linger.
+#[cfg(windows)]
+async fn shutdown_signal() {
+    use tokio::signal::windows;
+    let mut close = windows::ctrl_close().expect("install ctrl_close handler");
+    let mut logoff = windows::ctrl_logoff().expect("install ctrl_logoff handler");
+    let mut sd = windows::ctrl_shutdown().expect("install ctrl_shutdown handler");
+    let mut brk = windows::ctrl_break().expect("install ctrl_break handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = close.recv() => {}
+        _ = logoff.recv() => {}
+        _ = sd.recv() => {}
+        _ = brk.recv() => {}
+    }
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
 }
 
 enum Mode {
