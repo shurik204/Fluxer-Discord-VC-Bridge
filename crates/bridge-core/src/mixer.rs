@@ -112,6 +112,18 @@ fn soft_clip(sources: &[&[i16]], out: &mut [i16]) {
     }
 }
 
+/// Apply the soft-knee limiter to a buffer **in place** — a transparent peak
+/// safety net for a stream that didn't go through [`mix_into`], e.g. a single
+/// loud source published without mixing. Unity below the knee (speech is
+/// untouched), smooth toward the ceiling above it, so it never clips or wraps.
+/// Mirrors the ceiling `SoftClip` guarantees for the mixed path.
+pub fn soft_limit_in_place(samples: &mut [i16]) {
+    for s in samples.iter_mut() {
+        let y = soft_knee(*s as f32 / PEAK);
+        *s = (y * PEAK).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    }
+}
+
 /// Soft-knee limiter on a normalised sample: identity for `|x| <= KNEE`, then a
 /// smooth `tanh` compression toward ±1 that never actually reaches it.
 fn soft_knee(x: f32) -> f32 {
@@ -192,6 +204,23 @@ mod tests {
             assert!(s > 0, "must not wrap negative, got {s}");
             assert!(s > 30_000, "should still be loud (limited near ceiling), got {s}");
         }
+    }
+
+    #[test]
+    fn soft_limit_is_transparent_below_knee_and_tames_peaks() {
+        // Speech-level samples (well below the 0.8 knee) pass through untouched.
+        let mut s = [1000i16, -2000, 5000, -8000];
+        let before = s;
+        soft_limit_in_place(&mut s);
+        assert_eq!(s, before, "below-knee samples must be unchanged");
+
+        // A near-full-scale peak is compressed below the rails, sign preserved.
+        let mut loud = [i16::MAX, i16::MIN, 31000, -31000];
+        soft_limit_in_place(&mut loud);
+        assert!(loud[0] > 0 && loud[0] < i16::MAX, "positive peak tamed: {}", loud[0]);
+        assert!(loud[1] < 0 && loud[1] > i16::MIN, "negative peak tamed: {}", loud[1]);
+        assert!(loud[2] > 0 && loud[2] < 31000);
+        assert!(loud[3] < 0 && loud[3] > -31000);
     }
 
     #[test]

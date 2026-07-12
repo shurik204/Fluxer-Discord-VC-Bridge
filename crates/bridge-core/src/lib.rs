@@ -18,4 +18,4 @@ pub mod mixer;
 
 pub use audio::{AudioFrame, CHANNELS, FRAME_LEN, FRAME_MS, SAMPLES_PER_CHANNEL, SAMPLE_RATE};
 pub use jitter::SourceBuffer;
-pub use mixer::{mix_into, MixStrategy};
+pub use mixer::{mix_into, soft_limit_in_place, MixStrategy};

@@ -330,9 +330,11 @@ pub async fn bridge_pair_per_user(
 
     // Overflow (more speakers than pool bots) is mixed into the shared fallback
     // bot on a 20 ms clock, so simultaneous overflow speakers don't overwrite
-    // each other on the single fallback voice.
-    let mut overflow_to_fluxer = OverflowMixer::new(cfg.mix_strategy, cfg.jitter_frames);
-    let mut overflow_to_discord = OverflowMixer::new(cfg.mix_strategy, cfg.jitter_frames);
+    // each other on the single fallback voice. Always soft-clip here regardless
+    // of the configured strategy: this is a forced sum of several people onto one
+    // voice, so it should never hard-clip.
+    let mut overflow_to_fluxer = OverflowMixer::new(MixStrategy::SoftClip, cfg.jitter_frames);
+    let mut overflow_to_discord = OverflowMixer::new(MixStrategy::SoftClip, cfg.jitter_frames);
     let mut mix_tick = tokio::time::interval(FRAME);
     mix_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 

@@ -140,6 +140,12 @@ unsupported.
 - **`soft_clip`** — a soft-knee limiter. Speech passes at unity level while loud sums
   are smoothly limited, so it stays loud without ever clipping.
 
+Regardless of strategy, both output legs get a final **peak limiter** so loud speakers
+can't clip on the wire: Songbird soft-clips the Discord side, and the Fluxer publish
+path applies the same soft-knee limiter (transparent below ~80% full-scale). Note this
+can't undo distortion already present in a speaker's *input* — a mic clipping at the
+source in Discord is relayed as-is.
+
 ## Building on Windows
 
 The LiveKit crate compiles native WebRTC, which needs three things on Windows/MSVC —

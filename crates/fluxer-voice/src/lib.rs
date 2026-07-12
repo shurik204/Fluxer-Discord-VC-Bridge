@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bridge_core::{mix_into, AudioFrame, MixStrategy, SourceBuffer, CHANNELS, FRAME_LEN, SAMPLES_PER_CHANNEL, SAMPLE_RATE};
+use bridge_core::{mix_into, soft_limit_in_place, AudioFrame, MixStrategy, SourceBuffer, CHANNELS, FRAME_LEN, SAMPLES_PER_CHANNEL, SAMPLE_RATE};
 use futures_util::StreamExt;
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::*;
@@ -184,7 +184,12 @@ impl FluxerVoice {
 /// Push outgoing frames into the LiveKit source as fast as they arrive.
 fn spawn_publisher(source: NativeAudioSource, mut rx: mpsc::Receiver<AudioFrame>) {
     tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
+        while let Some(mut frame) = rx.recv().await {
+            // Peak-limit before publishing. This is the only output path without
+            // limiting (Songbird soft-clips the Discord side): a single loud
+            // speaker relayed by a pool bot, or the summed overflow fallback,
+            // could otherwise clip. Transparent to normal speech.
+            soft_limit_in_place(&mut frame.samples);
             let lk = LkAudioFrame {
                 data: std::borrow::Cow::Borrowed(&frame.samples),
                 sample_rate: SAMPLE_RATE,
