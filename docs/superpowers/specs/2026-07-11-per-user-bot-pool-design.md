@@ -22,22 +22,30 @@ constraints).
 - Per-source receive on both legs (`Receive::PerSource` in `discord-voice` /
   `fluxer-voice`); pool bots run `Receive::None` (publish/play only).
 - `pool.rs` — `PoolMember` + `connect_{fluxer,discord}_pool`.
-- `per_user.rs` — `Assigner` (one pool bot per speaker, name set over REST off the
-  hot path, shared-fallback overflow, bots reclaimed when a speaker leaves), plus
-  feedback-loop exclusion of pool bot ids from the primaries' reception. Clean
-  teardown of all pool bots on empty/exit.
+- `per_user.rs` — `Assigner` (one pool bot per speaker; name + avatar set over REST
+  off the hot path; bots reclaimed when a speaker leaves; dead bots pruned), plus
+  feedback-loop exclusion of pool bot ids from the primaries' reception, and an
+  `OverflowMixer` that mixes speakers past the pool into the shared fallback voice on
+  a 20 ms clock (so simultaneous overflow speakers don't overwrite each other).
+  Clean teardown of all pool bots on empty/exit.
 - `fluxer-gateway` — pool bots are excluded from voice-channel head-counts
   (`Gateway::exclude_from_headcount`) so a side reads as "empty" once the humans
   leave; otherwise the pool bots would keep the bridge alive forever.
+- Health: `DiscordVoice`/`FluxerVoice` expose `is_connected()` (Songbird driver
+  events / LiveKit room state); the coordinator prunes pool bots whose connection
+  dropped.
+- **Avatars** (best-effort): each pool bot copies the speaker's avatar via the `@me`
+  guild-member route. Discord supports bot per-guild avatars (added 2025-09; uses the
+  normal per-route rate limit, not the strict global `PATCH /users/@me` cap, and we
+  only set once per assignment). Fluxer's avatar CDN/route is a guess — attempted and
+  skipped on failure.
 - `coordinator.rs` dispatches to per-user mode whenever any pool bot is configured.
 - Names verified live earlier via the guild-nickname REST path (`name_probe`).
 
 **Deferred:**
 
-- **Avatars** — pool bots are assigned per user once per session, so a per-assignment
-  avatar set is feasible in principle, but Discord's bot-avatar change limit
-  (~2/hour, global) and Fluxer's undocumented avatar/CDN make it unreliable to build
-  blind. Left as a follow-up.
+- **Pool-bot auto-recreation** — a bot that drops mid-session is pruned but not
+  re-created until the next bridge cycle (gateway drop / channel empties).
 - **Multi-channel dynamic pooling** — bridging `test` and `tango` *simultaneously*.
   The pool machinery is per-channel-session today; concurrent pairs need a scheduler
   and per-pair bot allocation. Still one pair at a time.

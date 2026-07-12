@@ -19,6 +19,8 @@ tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 dotenvy = { workspace = true }
 anyhow = { workspace = true }
-# REST client for setting bot nicknames (per-user identity).
+# REST client for setting bot nicknames + avatars (per-user identity).
 reqwest = { version = "0.12", features = ["json"] }
 serde_json = { workspace = true }
+# Encode avatar images as data URIs for the guild-member avatar endpoint.
+base64 = "0.22"

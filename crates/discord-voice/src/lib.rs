@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -53,6 +53,9 @@ pub struct DiscordVoice {
     incoming: Option<mpsc::Receiver<AudioFrame>>,
     /// Per-speaker `(user_id, frame)` audio (`Receive::PerSource`).
     incoming_source: Option<mpsc::Receiver<(String, AudioFrame)>>,
+    /// False once Songbird's driver disconnects; lets the coordinator drop dead
+    /// pool bots. Flips back to true if the driver reconnects.
+    connected: Arc<AtomicBool>,
     /// Count of dropped playback frames (for rate-limited logging).
     dropped: AtomicU64,
 }
@@ -110,6 +113,12 @@ impl DiscordVoice {
         driver.add_global_event(Event::Track(TrackEvent::Error), TrackDiag);
         driver.add_global_event(Event::Track(TrackEvent::End), TrackDiag);
 
+        // Track driver connection health so pool bots that drop can be reclaimed.
+        let connected = Arc::new(AtomicBool::new(true));
+        driver.add_global_event(Event::Core(CoreEvent::DriverConnect), ConnMonitor(connected.clone()));
+        driver.add_global_event(Event::Core(CoreEvent::DriverReconnect), ConnMonitor(connected.clone()));
+        driver.add_global_event(Event::Core(CoreEvent::DriverDisconnect), ConnMonitor(connected.clone()));
+
         driver
             .connect(info)
             .await
@@ -128,8 +137,15 @@ impl DiscordVoice {
             outgoing: out_tx,
             incoming,
             incoming_source,
+            connected,
             dropped: AtomicU64::new(0),
         })
+    }
+
+    /// Whether Songbird's voice driver is currently connected (for pool-bot
+    /// health checks).
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 
     /// Queue a frame to play into Discord (drops it if playback has fallen behind).
@@ -237,6 +253,27 @@ impl EventHandler for PerSourceReceiver {
                 let user = map.get(ssrc).map(|u| u.to_string()).unwrap_or_else(|| format!("ssrc:{ssrc}"));
                 let _ = self.tx.try_send((user, frame));
             }
+        }
+        None
+    }
+}
+
+/// Tracks Songbird driver connection state into a shared flag, so the
+/// coordinator can detect and reclaim a pool bot whose voice connection dropped.
+struct ConnMonitor(Arc<AtomicBool>);
+
+#[async_trait]
+impl EventHandler for ConnMonitor {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        match ctx {
+            EventContext::DriverConnect(_) | EventContext::DriverReconnect(_) => {
+                self.0.store(true, Ordering::Relaxed);
+            }
+            EventContext::DriverDisconnect(_) => {
+                self.0.store(false, Ordering::Relaxed);
+                warn!("Discord voice driver disconnected");
+            }
+            _ => {}
         }
         None
     }

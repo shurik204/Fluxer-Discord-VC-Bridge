@@ -18,11 +18,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use bridge_core::AudioFrame;
+use bridge_core::{mix_into, AudioFrame, MixStrategy, SourceBuffer};
 use discord_voice::{DiscordVoice, Receive as DiscordReceive};
 use fluxer_gateway::Gateway;
 use fluxer_voice::{FluxerVoice, Receive as FluxerReceive};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{Config, PoolBot};
 use crate::coordinator::{humans_in, Pair};
@@ -34,6 +34,63 @@ const EVAL_INTERVAL: Duration = Duration::from_millis(1500);
 /// Cap on how long one pool bot may take to connect, so a single stuck join
 /// (e.g. a missing `VOICE_SERVER_UPDATE`) can't wedge the whole bridge start.
 const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// One audio frame is 20 ms; the overflow mixer runs on that clock.
+const FRAME: Duration = Duration::from_millis(20);
+/// Drop an overflow speaker's buffer after this many idle mixer ticks (~100 ms
+/// with no new frames) so stopped/departed speakers don't linger.
+const OVERFLOW_IDLE_TICKS: u8 = 5;
+
+/// Mixes the audio of speakers who overflowed the pool into one stream for the
+/// shared fallback bot, on a steady 20 ms tick — so two overflow speakers don't
+/// stomp each other on the single fallback voice.
+struct OverflowMixer {
+    /// Per overflow speaker: their jitter buffer + ticks since the last frame.
+    buffers: HashMap<String, (SourceBuffer, u8)>,
+    strategy: MixStrategy,
+    jitter: usize,
+}
+
+impl OverflowMixer {
+    fn new(strategy: MixStrategy, jitter: usize) -> Self {
+        Self { buffers: HashMap::new(), strategy, jitter }
+    }
+
+    /// Buffer one overflow frame for `user`.
+    fn push(&mut self, user: &str, frame: AudioFrame) {
+        let jitter = self.jitter;
+        let entry =
+            self.buffers.entry(user.to_string()).or_insert_with(|| (SourceBuffer::new(jitter), 0));
+        entry.0.push(frame);
+        entry.1 = 0; // fresh audio → reset the idle counter
+    }
+
+    /// Pull + mix one frame across all overflow speakers. Returns `None` when
+    /// there's nothing to play (no overflow, or only silence) so the caller can
+    /// skip publishing. Buffers idle for a while are garbage-collected.
+    fn pull_mixed(&mut self) -> Option<AudioFrame> {
+        if self.buffers.is_empty() {
+            return None;
+        }
+        let frames: Vec<AudioFrame> = self
+            .buffers
+            .values_mut()
+            .map(|(buf, idle)| {
+                *idle = idle.saturating_add(1);
+                buf.pull()
+            })
+            .collect();
+        self.buffers.retain(|_, (_, idle)| *idle < OVERFLOW_IDLE_TICKS);
+
+        let slices: Vec<&[i16]> = frames.iter().map(|f| f.samples.as_slice()).collect();
+        let mut out = AudioFrame::silence();
+        mix_into(self.strategy, &slices, &mut out.samples);
+        if out.is_silent() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+}
 
 /// Routes one platform's per-speaker audio onto pool bots, one bot per speaker,
 /// falling back to `overflow` when the pool is spent. Owned by the bridge loop
@@ -83,25 +140,63 @@ impl Assigner {
         None
     }
 
-    /// Look up the speaker's name and set the pool bot's nickname to it, off the
-    /// hot path. Best-effort: a failure just leaves the bot's account name.
+    /// Dress the pool bot up as the speaker — nickname (always) and avatar
+    /// (best-effort) — off the hot path. Failures just leave the bot's own
+    /// identity; audio still flows.
     fn spawn_rename(&self, user: &str, bot: &PoolMember) {
         let (api, token, guild, bot_id) = bot.nick_target();
         let (client, fetch_api, fetch_token, uid) =
             (self.client.clone(), self.fetch_api, self.fetch_token.clone(), user.to_string());
         tokio::spawn(async move {
-            let name = match nick::fetch_username(&client, fetch_api, &fetch_token, &uid).await {
-                Ok(name) => name,
+            let profile = match nick::fetch_user_profile(&client, fetch_api, &fetch_token, &uid).await {
+                Ok(p) => p,
                 Err(e) => {
-                    warn!(user = %uid, error = %e, "could not fetch speaker name; leaving bot name");
+                    warn!(user = %uid, error = %e, "could not fetch speaker profile; leaving bot identity");
                     return;
                 }
             };
-            match nick::set_nickname(&client, api, &token, &guild, &bot_id, &name).await {
-                Ok(()) => info!(user = %uid, %name, "pool bot now voicing user"),
-                Err(e) => warn!(user = %uid, %name, error = %e, "could not set pool bot nickname"),
+            match nick::set_nickname(&client, api, &token, &guild, &bot_id, &profile.name).await {
+                Ok(()) => info!(user = %uid, name = %profile.name, "pool bot now voicing user"),
+                Err(e) => {
+                    warn!(user = %uid, name = %profile.name, error = %e, "could not set pool bot nickname")
+                }
+            }
+            // Avatar needs the @me member route; Discord supports it for bots,
+            // Fluxer is unverified — so this is strictly best-effort.
+            if let Some(hash) = profile.avatar_hash {
+                match nick::set_guild_avatar_from(&client, fetch_api, api, &token, &guild, &uid, &hash)
+                    .await
+                {
+                    Ok(()) => debug!(user = %uid, "pool bot avatar set to match user"),
+                    Err(e) => debug!(user = %uid, error = %e, "avatar copy skipped (best-effort)"),
+                }
             }
         });
+    }
+
+    /// Drop any pool bot whose voice connection has died — assigned bots (their
+    /// speaker will reassign or fall back) and idle ones alike — so we never keep
+    /// routing audio into a dead connection. The pool shrinks for the rest of the
+    /// session; a full rebuild (on gateway drop) restores it.
+    async fn prune_dead(&mut self) {
+        let dead: Vec<String> =
+            self.assigned.iter().filter(|(_, b)| !b.is_connected()).map(|(k, _)| k.clone()).collect();
+        for user in dead {
+            if let Some(bot) = self.assigned.remove(&user) {
+                warn!(%user, "pool bot lost its connection — dropping");
+                bot.close().await;
+            }
+        }
+        let mut alive = VecDeque::with_capacity(self.available.len());
+        while let Some(bot) = self.available.pop_front() {
+            if bot.is_connected() {
+                alive.push_back(bot);
+            } else {
+                warn!("idle pool bot lost its connection — dropping");
+                bot.close().await;
+            }
+        }
+        self.available = alive;
     }
 
     /// Return to the pool any bot whose speaker is no longer in the channel, so
@@ -233,6 +328,14 @@ pub async fn bridge_pair_per_user(
 
     info!("per-user bridge live — remote speakers appear under their own names");
 
+    // Overflow (more speakers than pool bots) is mixed into the shared fallback
+    // bot on a 20 ms clock, so simultaneous overflow speakers don't overwrite
+    // each other on the single fallback voice.
+    let mut overflow_to_fluxer = OverflowMixer::new(cfg.mix_strategy, cfg.jitter_frames);
+    let mut overflow_to_discord = OverflowMixer::new(cfg.mix_strategy, cfg.jitter_frames);
+    let mut mix_tick = tokio::time::interval(FRAME);
+    mix_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     let mut check = tokio::time::interval(EVAL_INTERVAL);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -246,11 +349,11 @@ pub async fn bridge_pair_per_user(
                 // bot (and a doomed name lookup); relay via the shared fallback
                 // until the speaking-state update arrives (usually within a tick).
                 Some((user, frame)) if user.starts_with("ssrc:") => {
-                    fluxer.send_frame(frame).await;
+                    overflow_to_fluxer.push(&user, frame);
                 }
                 Some((user, frame)) => {
                     if let Some(overflow) = df.route(&user, frame).await {
-                        fluxer.send_frame(overflow).await; // shared fallback into Fluxer
+                        overflow_to_fluxer.push(&user, overflow); // shared fallback into Fluxer
                     }
                 }
                 None => break Ok(()),
@@ -260,11 +363,19 @@ pub async fn bridge_pair_per_user(
                 Some((user, _)) if f_pool_ids.contains(&user) => {}
                 Some((user, frame)) => {
                     if let Some(overflow) = fd.route(&user, frame).await {
-                        discord.send_frame(overflow); // shared fallback into Discord
+                        overflow_to_discord.push(&user, overflow); // shared fallback into Discord
                     }
                 }
                 None => break Ok(()),
             },
+            _ = mix_tick.tick() => {
+                if let Some(frame) = overflow_to_fluxer.pull_mixed() {
+                    fluxer.send_frame(frame).await;
+                }
+                if let Some(frame) = overflow_to_discord.pull_mixed() {
+                    discord.send_frame(frame);
+                }
+            }
             _ = check.tick() => {
                 if discord_gw.is_closed() || fluxer_gw.is_closed() {
                     break Err(anyhow!("gateway disconnected during bridge"));
@@ -277,6 +388,9 @@ pub async fn bridge_pair_per_user(
                     fluxer_gw.channel_occupants(f_guild, &pair.fluxer_channel).into_iter().collect();
                 df.release_absent(&d_present);
                 fd.release_absent(&f_present);
+                // Drop any pool bots whose voice connection has died.
+                df.prune_dead().await;
+                fd.prune_dead().await;
 
                 let d_humans = humans_in(discord_gw, d_guild, &pair.discord_channel);
                 let f_humans = humans_in(fluxer_gw, f_guild, &pair.fluxer_channel);
@@ -295,4 +409,50 @@ pub async fn bridge_pair_per_user(
     let _ = fluxer_gw.leave_voice(f_guild);
     fluxer.close().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bridge_core::FRAME_LEN;
+
+    fn tone(v: i16) -> AudioFrame {
+        AudioFrame::from_stereo(&[v; FRAME_LEN])
+    }
+
+    #[test]
+    fn empty_overflow_mixer_yields_nothing() {
+        let mut m = OverflowMixer::new(MixStrategy::default(), 1);
+        assert!(m.pull_mixed().is_none());
+    }
+
+    #[test]
+    fn single_overflow_speaker_is_relayed() {
+        let mut m = OverflowMixer::new(MixStrategy::default(), 1);
+        m.push("u1", tone(100));
+        let out = m.pull_mixed().expect("buffered frame should be relayed");
+        assert_eq!(out.samples[0], 100);
+    }
+
+    #[test]
+    fn two_overflow_speakers_are_mixed() {
+        // saturating_sum: two speakers add together into the one fallback voice.
+        let mut m = OverflowMixer::new(MixStrategy::default(), 1);
+        m.push("u1", tone(100));
+        m.push("u2", tone(30));
+        let out = m.pull_mixed().expect("mix of two speakers");
+        assert_eq!(out.samples[0], 130);
+    }
+
+    #[test]
+    fn idle_overflow_speaker_is_garbage_collected() {
+        let mut m = OverflowMixer::new(MixStrategy::default(), 1);
+        m.push("u1", tone(100));
+        // One pull drains the frame; further pulls underrun and age the buffer out.
+        for _ in 0..=OVERFLOW_IDLE_TICKS {
+            let _ = m.pull_mixed();
+        }
+        assert!(m.buffers.is_empty(), "a speaker who stopped should be dropped");
+        assert!(m.pull_mixed().is_none());
+    }
 }

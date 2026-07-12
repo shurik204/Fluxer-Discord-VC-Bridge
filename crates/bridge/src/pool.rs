@@ -45,11 +45,11 @@ impl PoolMember {
         }
     }
 
-    /// Whether the underlying connection is still up (Fluxer only for now).
+    /// Whether the underlying voice connection is still up.
     pub fn is_connected(&self) -> bool {
         match self {
             PoolMember::Fluxer { voice, .. } => voice.is_connected(),
-            PoolMember::Discord { .. } => true, // TODO: track Songbird driver disconnect
+            PoolMember::Discord { voice, .. } => voice.is_connected(),
         }
     }
 
