@@ -19,8 +19,9 @@ individual channels.
 - **Bidirectional** live voice, mixed per side and relayed to the other.
 - **Per-user identity (optional)** — add extra "pool" bot accounts and each remote
   speaker is re-voiced by their *own* bot wearing their name, instead of collapsing
-  into one mixed relay voice. Overflow past the pool falls back to the shared mix, so
-  no audio is ever dropped.
+  into one mixed relay voice. A departed speaker's bot is reclaimed for the next
+  talker; overflow past the pool falls back to a shared relay voice, so no audio is
+  ever dropped.
 - **Name-based auto-discovery** — matches voice channels by name (case-insensitive,
   whitespace-trimmed) across both servers, joining and leaving dynamically as people
   come and go.
@@ -120,9 +121,12 @@ DISCORD_POOL_APP_ID_1=…
 
 Add `_2`, `_3`, … to grow either pool; numbering must be contiguous (the scan stops at
 the first gap). Each pool bot must be a member of the relevant server with **Connect**
-and **Speak**. Configuring *any* pool bot switches the bridge into per-user mode. Size
-each pool for the number of people who talk at once on that side; extra simultaneous
-speakers beyond the pool fall back to the shared mixed relay voice.
+and **Speak**. Configuring *any* pool bot switches the bridge into per-user mode.
+
+A bot is assigned to a speaker on their first word and reclaimed when they leave the
+channel, so a pool of *N* covers any *N* people talking at once. Size each pool for
+your peak concurrent speakers; extra speakers beyond that share one fallback relay
+voice (so their audio can overlap — hence sizing to concurrency).
 
 ### Mixing strategies
 
@@ -158,9 +162,9 @@ takes a few minutes because of WebRTC.
 - **Hosted Fluxer is alpha.** Its bot/voice API is undocumented and may change.
 - **Per-user identity needs a bot per concurrent speaker.** Without pool bots, each
   side is relayed as one participant. With them, attribution is limited by pool size —
-  speakers past the pool fall back to the shared mixed voice — and each represented
-  speaker consumes one bot account. Names are best-effort (set over REST, subject to
-  each platform's rate limits); avatars are not yet applied.
+  speakers past the pool share one fallback relay voice — and each represented speaker
+  consumes one bot account. Names are best-effort (set over REST, subject to each
+  platform's rate limits); avatars are not yet applied.
 
 ## Project layout
 

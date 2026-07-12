@@ -23,8 +23,12 @@ constraints).
   `fluxer-voice`); pool bots run `Receive::None` (publish/play only).
 - `pool.rs` — `PoolMember` + `connect_{fluxer,discord}_pool`.
 - `per_user.rs` — `Assigner` (one pool bot per speaker, name set over REST off the
-  hot path, shared-fallback overflow), plus feedback-loop exclusion of pool bot ids
-  from the primaries' reception. Clean teardown of all pool bots on empty/exit.
+  hot path, shared-fallback overflow, bots reclaimed when a speaker leaves), plus
+  feedback-loop exclusion of pool bot ids from the primaries' reception. Clean
+  teardown of all pool bots on empty/exit.
+- `fluxer-gateway` — pool bots are excluded from voice-channel head-counts
+  (`Gateway::exclude_from_headcount`) so a side reads as "empty" once the humans
+  leave; otherwise the pool bots would keep the bridge alive forever.
 - `coordinator.rs` dispatches to per-user mode whenever any pool bot is configured.
 - Names verified live earlier via the guild-nickname REST path (`name_probe`).
 

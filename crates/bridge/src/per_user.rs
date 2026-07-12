@@ -31,6 +31,9 @@ use crate::pool::{self, PoolMember};
 
 const DISCORD_GATEWAY_DEFAULT: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const EVAL_INTERVAL: Duration = Duration::from_millis(1500);
+/// Cap on how long one pool bot may take to connect, so a single stuck join
+/// (e.g. a missing `VOICE_SERVER_UPDATE`) can't wedge the whole bridge start.
+const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Routes one platform's per-speaker audio onto pool bots, one bot per speaker,
 /// falling back to `overflow` when the pool is spent. Owned by the bridge loop
@@ -101,6 +104,21 @@ impl Assigner {
         });
     }
 
+    /// Return to the pool any bot whose speaker is no longer in the channel, so
+    /// their slot (and name) can be reused. Also drops stale keys that never map
+    /// to a present user (e.g. transient `ssrc:<n>` tags). The freed bot stays
+    /// connected and silent until reassigned — its nickname is reset on reuse.
+    fn release_absent(&mut self, present: &HashSet<String>) {
+        let gone: Vec<String> =
+            self.assigned.keys().filter(|u| !present.contains(*u)).cloned().collect();
+        for user in gone {
+            if let Some(bot) = self.assigned.remove(&user) {
+                info!(%user, "speaker left — returning pool bot to the pool");
+                self.available.push_back(bot);
+            }
+        }
+    }
+
     /// Leave voice on every bot this assigner owns.
     async fn close_all(self) {
         for (_, bot) in self.assigned {
@@ -121,9 +139,10 @@ where
 {
     let mut connected = Vec::new();
     for bot in bots {
-        match connect(bot.clone()).await {
-            Ok(member) => connected.push(member),
-            Err(e) => warn!(side, id = %bot.user_id, error = %e, "pool bot failed to join; skipping"),
+        match tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect(bot.clone())).await {
+            Ok(Ok(member)) => connected.push(member),
+            Ok(Err(e)) => warn!(side, id = %bot.user_id, error = %e, "pool bot failed to join; skipping"),
+            Err(_) => warn!(side, id = %bot.user_id, "pool bot join timed out; skipping"),
         }
     }
     info!(side, connected = connected.len(), configured = bots.len(), "pool bots ready");
@@ -190,6 +209,10 @@ pub async fn bridge_pair_per_user(
     // Exclude every pool bot's own id from each primary's per-source reception.
     let f_pool_ids: HashSet<String> = fluxer_bots.iter().map(|b| b.user_id.clone()).collect();
     let d_pool_ids: HashSet<String> = discord_bots.iter().map(|b| b.user_id.clone()).collect();
+    // Pool bots sit in the channel too; keep them out of the human head-count or
+    // the bridge would never see a side "empty" and never tear down.
+    discord_gw.exclude_from_headcount(d_pool_ids.iter().cloned());
+    fluxer_gw.exclude_from_headcount(f_pool_ids.iter().cloned());
 
     let (d_channel, f_channel) = (pair.discord_channel.clone(), pair.fluxer_channel.clone());
     let fluxer_pool = connect_pool(&fluxer_bots, "fluxer", |bot| {
@@ -219,6 +242,12 @@ pub async fn bridge_pair_per_user(
                 // Skip our own Discord pool bots (they're replaying Fluxer audio;
                 // routing them back into Fluxer would echo).
                 Some((user, _)) if d_pool_ids.contains(&user) => {}
+                // SSRC not yet mapped to a user id — don't spin up a mis-keyed pool
+                // bot (and a doomed name lookup); relay via the shared fallback
+                // until the speaking-state update arrives (usually within a tick).
+                Some((user, frame)) if user.starts_with("ssrc:") => {
+                    fluxer.send_frame(frame).await;
+                }
                 Some((user, frame)) => {
                     if let Some(overflow) = df.route(&user, frame).await {
                         fluxer.send_frame(overflow).await; // shared fallback into Fluxer
@@ -240,6 +269,15 @@ pub async fn bridge_pair_per_user(
                 if discord_gw.is_closed() || fluxer_gw.is_closed() {
                     break Err(anyhow!("gateway disconnected during bridge"));
                 }
+                // Reclaim pool bots whose speaker has left, so their slot + name
+                // can be reused by whoever talks next.
+                let d_present: HashSet<String> =
+                    discord_gw.channel_occupants(d_guild, &pair.discord_channel).into_iter().collect();
+                let f_present: HashSet<String> =
+                    fluxer_gw.channel_occupants(f_guild, &pair.fluxer_channel).into_iter().collect();
+                df.release_absent(&d_present);
+                fd.release_absent(&f_present);
+
                 let d_humans = humans_in(discord_gw, d_guild, &pair.discord_channel);
                 let f_humans = humans_in(fluxer_gw, f_guild, &pair.fluxer_channel);
                 if d_humans == 0 || f_humans == 0 {

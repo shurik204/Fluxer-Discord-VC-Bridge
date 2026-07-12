@@ -81,6 +81,10 @@ pub struct ChannelOccupancy {
 struct Shared {
     guilds: Mutex<HashMap<String, GuildView>>,
     bot_user_id: Mutex<Option<String>>,
+    /// Extra user ids to exclude from human head-counts — e.g. pool bots that
+    /// sit in a bridged channel. Without this, those bots keep a channel looking
+    /// "occupied" after every human leaves, so a bridge would never tear down.
+    extra_excludes: Mutex<HashSet<String>>,
     /// The bot's own voice session id, captured after a join.
     bot_session: Mutex<Option<String>>,
     /// Set while a `join_and_get_server` awaits its VOICE_SERVER_UPDATE.
@@ -96,13 +100,20 @@ struct Shared {
 
 impl Shared {
     fn humans(&self, guild: &str, channel: &str) -> usize {
+        // Clone both exclusion sources before locking `guilds` so we never hold
+        // two of these locks at once (keeps lock order simple / deadlock-free).
         let bot = self.bot_user_id.lock().unwrap().clone();
+        let excludes = self.extra_excludes.lock().unwrap().clone();
         self.guilds
             .lock()
             .unwrap()
             .get(guild)
             .and_then(|g| g.occupancy.get(channel))
-            .map_or(0, |s| s.iter().filter(|u| Some(u.as_str()) != bot.as_deref()).count())
+            .map_or(0, |s| {
+                s.iter()
+                    .filter(|u| Some(u.as_str()) != bot.as_deref() && !excludes.contains(u.as_str()))
+                    .count()
+            })
     }
 }
 
@@ -127,6 +138,7 @@ impl Gateway {
         let shared = Arc::new(Shared {
             guilds: Mutex::new(HashMap::new()),
             bot_user_id: Mutex::new(cfg.bot_user_id.clone()),
+            extra_excludes: Mutex::new(HashSet::new()),
             bot_session: Mutex::new(None),
             pending: Mutex::new(None),
             changed: Notify::new(),
@@ -247,6 +259,13 @@ impl Gateway {
     /// The bot's own user id, once READY has been seen.
     pub fn bot_user_id(&self) -> Option<String> {
         self.shared.bot_user_id.lock().unwrap().clone()
+    }
+
+    /// Exclude additional user ids (e.g. pool bots) from voice-channel human
+    /// head-counts, so they don't keep a bridge "occupied" after the humans
+    /// leave. Ids are always bots, so excluding them permanently is correct.
+    pub fn exclude_from_headcount(&self, ids: impl IntoIterator<Item = String>) {
+        self.shared.extra_excludes.lock().unwrap().extend(ids);
     }
 
     /// Snapshot of a guild's voice channels with per-channel human counts.
