@@ -303,23 +303,53 @@ impl EventHandler for TrackDiag {
     }
 }
 
+/// Prebuffer this many 20 ms frames before playback starts (and again after an
+/// underrun) so uneven frame-arrival timing doesn't insert silence gaps mid-word.
+/// This is the playback jitter buffer the per-source path relies on; without it,
+/// a single late frame makes Songbird read silence then the frame — audible as a
+/// warbling, unsteady relay. ~60 ms of cushion.
+const PLAYBACK_PREBUFFER: usize = 3;
+/// Drop the oldest queued frames past this depth so clock drift / bursts can't
+/// grow playback latency without bound (~240 ms).
+const PLAYBACK_MAX_DEPTH: usize = 12;
+
 /// A [`MediaSource`] that turns queued 20 ms frames into the interleaved **f32**
-/// PCM byte stream `RawAdapter` expects. Never blocks and never ends while the
-/// bridge runs: it emits silence when the queue is empty so playback stays live,
-/// and only signals EOF once the sender is dropped.
+/// PCM byte stream `RawAdapter` expects, with a small jitter buffer so playback is
+/// steady. Never blocks and never ends while the bridge runs (silence keeps the
+/// stream flowing); only signals EOF once the sender is dropped.
 struct PcmSource {
     rx: flume::Receiver<AudioFrame>,
     /// f32-LE bytes not yet handed to the reader.
     leftover: Vec<u8>,
+    /// False while (re)building the prebuffer cushion after start or an underrun.
+    playing: bool,
 }
 
 impl PcmSource {
     fn new(rx: flume::Receiver<AudioFrame>) -> Self {
-        Self { rx, leftover: Vec::new() }
+        Self { rx, leftover: Vec::new(), playing: false }
+    }
+
+    fn load_silence(&mut self) {
+        self.leftover = vec![0u8; FRAME_LEN * 4];
     }
 
     /// Refill `leftover`. Returns false only when the sender is gone (EOF).
     fn refill(&mut self) -> bool {
+        // Bound latency: if the queue got too deep (a burst, or slow clock drift),
+        // drop the oldest frames rather than let playback fall behind.
+        while self.rx.len() > PLAYBACK_MAX_DEPTH {
+            let _ = self.rx.try_recv();
+        }
+        // Hold at silence until a cushion has built up, so jittery arrivals don't
+        // immediately underrun.
+        if !self.playing {
+            if self.rx.len() < PLAYBACK_PREBUFFER {
+                self.load_silence();
+                return true;
+            }
+            self.playing = true;
+        }
         match self.rx.try_recv() {
             Ok(frame) => {
                 self.leftover.clear();
@@ -329,9 +359,10 @@ impl PcmSource {
                 }
                 true
             }
-            // Nothing queued → a frame of silence keeps the stream flowing.
+            // Ran dry → play silence and rebuild the cushion before resuming.
             Err(flume::TryRecvError::Empty) => {
-                self.leftover = vec![0u8; FRAME_LEN * 4];
+                self.playing = false;
+                self.load_silence();
                 true
             }
             Err(flume::TryRecvError::Disconnected) => false,
