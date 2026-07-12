@@ -76,8 +76,17 @@ impl FluxerVoice {
         info!(endpoint, "connected to LiveKit room");
 
         // ── Publish one track fed by `outgoing` frames ──────────────────────
+        // Disable WebRTC's capture DSP. Echo cancellation / noise suppression /
+        // auto gain control all assume a live microphone; on already-clean bridged
+        // audio they cause artefacts — noise suppression chops the signal
+        // ("glitchy"), and AGC rides the level so one speaker ducks under another.
+        // We're a relay, so publish the audio exactly as received.
         let source = NativeAudioSource::new(
-            AudioSourceOptions::default(),
+            AudioSourceOptions {
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
+            },
             SAMPLE_RATE,
             CHANNELS as u32,
             100, // internal queue (ms)

@@ -18,10 +18,11 @@ individual channels.
 
 - **Bidirectional** live voice, mixed per side and relayed to the other.
 - **Per-user identity (optional)** — add extra "pool" bot accounts and each remote
-  speaker is re-voiced by their *own* bot wearing their name (and avatar, best-effort),
-  instead of collapsing into one mixed relay voice. A departed speaker's bot is
-  reclaimed for the next talker, dropped bots are detected and pruned, and overflow
-  past the pool is mixed into a shared relay voice — so no audio is ever dropped.
+  speaker is re-voiced by their *own* bot wearing their name and avatar (best-effort),
+  tagged with their home side (e.g. `Rune (discord)`), instead of collapsing into one
+  mixed relay voice. A departed speaker's bot is reclaimed for the next talker, dropped
+  bots are detected and pruned, and overflow past the pool is mixed into a shared relay
+  voice — so no audio is ever dropped.
 - **Name-based auto-discovery** — matches voice channels by name (case-insensitive,
   whitespace-trimmed) across both servers, joining and leaving dynamically as people
   come and go.

@@ -92,6 +92,18 @@ impl OverflowMixer {
     }
 }
 
+/// Discord's nickname limit (Fluxer matches it).
+const NICK_MAX: usize = 32;
+
+/// `"Name (discord)"` / `"Name (fluxer)"`, clamped to the nickname limit by
+/// trimming the name — never the label — so the platform tag always survives.
+fn decorated_nick(name: &str, source_label: &str) -> String {
+    let suffix = format!(" ({source_label})");
+    let room = NICK_MAX.saturating_sub(suffix.chars().count());
+    let base: String = name.chars().take(room).collect();
+    format!("{base}{suffix}")
+}
+
 /// Routes one platform's per-speaker audio onto pool bots, one bot per speaker,
 /// falling back to `overflow` when the pool is spent. Owned by the bridge loop
 /// (single task), so no locking is needed.
@@ -106,6 +118,9 @@ struct Assigner {
     /// platform: Discord for D→F, Fluxer for F→D).
     fetch_api: &'static str,
     fetch_token: String,
+    /// The speaker's home platform (`"discord"`/`"fluxer"`), appended to the pool
+    /// bot's nickname so viewers know which side the person is bridged from.
+    source_label: &'static str,
 }
 
 impl Assigner {
@@ -114,6 +129,7 @@ impl Assigner {
         client: reqwest::Client,
         fetch_api: &'static str,
         fetch_token: String,
+        source_label: &'static str,
     ) -> Self {
         Self {
             available: available.into(),
@@ -121,6 +137,7 @@ impl Assigner {
             client,
             fetch_api,
             fetch_token,
+            source_label,
         }
     }
 
@@ -145,8 +162,13 @@ impl Assigner {
     /// identity; audio still flows.
     fn spawn_rename(&self, user: &str, bot: &PoolMember) {
         let (api, token, guild, bot_id) = bot.nick_target();
-        let (client, fetch_api, fetch_token, uid) =
-            (self.client.clone(), self.fetch_api, self.fetch_token.clone(), user.to_string());
+        let (client, fetch_api, fetch_token, uid, label) = (
+            self.client.clone(),
+            self.fetch_api,
+            self.fetch_token.clone(),
+            user.to_string(),
+            self.source_label,
+        );
         tokio::spawn(async move {
             let profile = match nick::fetch_user_profile(&client, fetch_api, &fetch_token, &uid).await {
                 Ok(p) => p,
@@ -155,10 +177,11 @@ impl Assigner {
                     return;
                 }
             };
-            match nick::set_nickname(&client, api, &token, &guild, &bot_id, &profile.name).await {
-                Ok(()) => info!(user = %uid, name = %profile.name, "pool bot now voicing user"),
+            let nickname = decorated_nick(&profile.name, label);
+            match nick::set_nickname(&client, api, &token, &guild, &bot_id, &nickname).await {
+                Ok(()) => info!(user = %uid, nick = %nickname, "pool bot now voicing user"),
                 Err(e) => {
-                    warn!(user = %uid, name = %profile.name, error = %e, "could not set pool bot nickname")
+                    warn!(user = %uid, nick = %nickname, error = %e, "could not set pool bot nickname")
                 }
             }
             // Avatar needs the @me member route; Discord supports it for bots,
@@ -322,9 +345,9 @@ pub async fn bridge_pair_per_user(
     .await;
 
     // D→F: Discord speakers voiced by Fluxer pool bots (names looked up on Discord).
-    let mut df = Assigner::new(fluxer_pool, client.clone(), nick::DISCORD_API, d_token);
+    let mut df = Assigner::new(fluxer_pool, client.clone(), nick::DISCORD_API, d_token, "discord");
     // F→D: Fluxer speakers voiced by Discord pool bots (names looked up on Fluxer).
-    let mut fd = Assigner::new(discord_pool, client.clone(), nick::FLUXER_API, f_token);
+    let mut fd = Assigner::new(discord_pool, client.clone(), nick::FLUXER_API, f_token, "fluxer");
 
     info!("per-user bridge live — remote speakers appear under their own names");
 
@@ -420,6 +443,17 @@ mod tests {
 
     fn tone(v: i16) -> AudioFrame {
         AudioFrame::from_stereo(&[v; FRAME_LEN])
+    }
+
+    #[test]
+    fn decorated_nick_tags_source_and_clamps_length() {
+        assert_eq!(decorated_nick("Rune", "discord"), "Rune (discord)");
+        assert_eq!(decorated_nick("Nunchuk", "fluxer"), "Nunchuk (fluxer)");
+        // A long name is trimmed so the whole nick fits 32 chars, tag intact.
+        let long = "A".repeat(40);
+        let got = decorated_nick(&long, "discord");
+        assert_eq!(got.chars().count(), NICK_MAX);
+        assert!(got.ends_with(" (discord)"));
     }
 
     #[test]
