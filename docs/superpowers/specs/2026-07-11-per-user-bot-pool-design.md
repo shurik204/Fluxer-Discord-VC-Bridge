@@ -15,6 +15,29 @@ skin"), a **dynamic pool from `.env`**, and a **shared mixed fallback** when the
 is exhausted. Identity is **names-first**; avatars are **best-effort** (see
 constraints).
 
+## Implementation status (2026-07-11)
+
+**Built and compiling** (pending live multi-bot verification):
+
+- Per-source receive on both legs (`Receive::PerSource` in `discord-voice` /
+  `fluxer-voice`); pool bots run `Receive::None` (publish/play only).
+- `pool.rs` — `PoolMember` + `connect_{fluxer,discord}_pool`.
+- `per_user.rs` — `Assigner` (one pool bot per speaker, name set over REST off the
+  hot path, shared-fallback overflow), plus feedback-loop exclusion of pool bot ids
+  from the primaries' reception. Clean teardown of all pool bots on empty/exit.
+- `coordinator.rs` dispatches to per-user mode whenever any pool bot is configured.
+- Names verified live earlier via the guild-nickname REST path (`name_probe`).
+
+**Deferred:**
+
+- **Avatars** — pool bots are assigned per user once per session, so a per-assignment
+  avatar set is feasible in principle, but Discord's bot-avatar change limit
+  (~2/hour, global) and Fluxer's undocumented avatar/CDN make it unreliable to build
+  blind. Left as a follow-up.
+- **Multi-channel dynamic pooling** — bridging `test` and `tango` *simultaneously*.
+  The pool machinery is per-channel-session today; concurrent pairs need a scheduler
+  and per-pair bot allocation. Still one pair at a time.
+
 ## Topology
 
 Receiving is centralized; publishing/attribution is fanned out.
