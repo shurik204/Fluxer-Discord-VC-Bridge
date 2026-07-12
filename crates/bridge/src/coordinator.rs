@@ -160,9 +160,8 @@ async fn bridge_pair(
     let mut fluxer = FluxerVoice::connect(
         &fvc.endpoint,
         &fvc.token,
-        strategy,
-        cfg.jitter_frames,
         cfg.value("FLUXER_APPLICATION_ID"),
+        fluxer_voice::Receive::Mixed { strategy, jitter_frames: cfg.jitter_frames },
     )
     .await?;
 

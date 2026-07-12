@@ -78,7 +78,13 @@ async fn probe() -> anyhow::Result<()> {
     println!("joining channel {channel} as pool bot…");
 
     let voice = gw.join_and_get_server(&guild, &channel).await?;
-    let fluxer = FluxerVoice::connect(&voice.endpoint, &voice.token, MixStrategy::default(), 2, None).await?;
+    let fluxer = FluxerVoice::connect(
+        &voice.endpoint,
+        &voice.token,
+        None,
+        fluxer_voice::Receive::Mixed { strategy: MixStrategy::default(), jitter_frames: 2 },
+    )
+    .await?;
 
     println!("\n★ set guild nickname to \"{DISPLAY_NAME}\" and joined voice.");
     println!("  → Open Fluxer, look at this voice channel, and check the bot's name.");

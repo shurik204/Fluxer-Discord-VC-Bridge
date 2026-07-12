@@ -32,15 +32,30 @@ use tracing::{debug, error, info, warn};
 /// (which push) and the mix task (which pulls).
 type Buffers = Arc<Mutex<HashMap<String, SourceBuffer>>>;
 
+/// How a connection delivers the audio it receives.
+pub enum Receive {
+    /// Mix all participants into one stream (read via [`FluxerVoice::recv_frame`]).
+    Mixed { strategy: MixStrategy, jitter_frames: usize },
+    /// Emit one frame per participant, tagged with their Fluxer user id (read via
+    /// [`FluxerVoice::recv_source`]).
+    PerSource,
+    /// Don't process received audio — publish-only pool bots.
+    None,
+}
+
 /// A connected Fluxer voice session.
 pub struct FluxerVoice {
-    /// Frames to publish into Fluxer (the mixed audio from the Discord side).
+    /// Frames to publish into Fluxer (audio from the Discord side).
     outgoing: mpsc::Sender<AudioFrame>,
-    /// Mixed audio coming from Fluxer participants (to play into Discord).
-    incoming: mpsc::Receiver<AudioFrame>,
+    /// Mixed audio from Fluxer participants (`Receive::Mixed`).
+    incoming: Option<mpsc::Receiver<AudioFrame>>,
+    /// Per-participant `(user_id, frame)` audio (`Receive::PerSource`).
+    incoming_source: Option<mpsc::Receiver<(String, AudioFrame)>>,
     /// The LiveKit room; kept alive, and closed explicitly on teardown so the
     /// bot doesn't linger as a ghost participant.
     room: Arc<Room>,
+    /// False once the room drops; lets the coordinator check pool-bot health.
+    connected: Arc<AtomicBool>,
     /// Count of dropped publish frames (for rate-limited logging).
     dropped: AtomicU64,
 }
@@ -53,9 +68,8 @@ impl FluxerVoice {
     pub async fn connect(
         endpoint: &str,
         token: &str,
-        strategy: MixStrategy,
-        jitter_frames: usize,
         bot_user_id: Option<String>,
+        receive: Receive,
     ) -> anyhow::Result<Self> {
         let (room, room_events) = Room::connect(endpoint, token, RoomOptions::default()).await?;
         let room = Arc::new(room);
@@ -88,13 +102,32 @@ impl FluxerVoice {
         // `recv_frame` returns None and the coordinator tears the bridge down
         // (and reconnects) instead of publishing into a dead room.
         let connected = Arc::new(AtomicBool::new(true));
-        let buffers: Buffers = Arc::new(Mutex::new(HashMap::new()));
-        spawn_subscriber(room_events, buffers.clone(), jitter_frames, bot_user_id, connected.clone());
+        let mut incoming = None;
+        let mut incoming_source = None;
+        match receive {
+            Receive::Mixed { strategy, jitter_frames } => {
+                let buffers: Buffers = Arc::new(Mutex::new(HashMap::new()));
+                spawn_subscriber(room_events, buffers.clone(), jitter_frames, bot_user_id, connected.clone());
+                let (tx, rx) = mpsc::channel::<AudioFrame>(64);
+                spawn_mixer(buffers, tx, strategy, connected.clone());
+                incoming = Some(rx);
+            }
+            Receive::PerSource => {
+                let (tx, rx) = mpsc::channel::<(String, AudioFrame)>(128);
+                spawn_subscriber_per_source(room_events, tx, bot_user_id, connected.clone());
+                incoming_source = Some(rx);
+            }
+            Receive::None => spawn_drainer(room_events, connected.clone()),
+        }
 
-        let (incoming_tx, incoming_rx) = mpsc::channel::<AudioFrame>(64);
-        spawn_mixer(buffers, incoming_tx, strategy, connected);
-
-        Ok(Self { outgoing: outgoing_tx, incoming: incoming_rx, room, dropped: AtomicU64::new(0) })
+        Ok(Self {
+            outgoing: outgoing_tx,
+            incoming,
+            incoming_source,
+            room,
+            connected,
+            dropped: AtomicU64::new(0),
+        })
     }
 
     /// Set this bot's display name in the LiveKit room. Used by pool bots to
@@ -125,9 +158,26 @@ impl FluxerVoice {
         }
     }
 
-    /// Await the next mixed frame from Fluxer participants.
+    /// Await the next mixed frame (`Receive::Mixed`). Never resolves in other modes.
     pub async fn recv_frame(&mut self) -> Option<AudioFrame> {
-        self.incoming.recv().await
+        match &mut self.incoming {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Await the next per-participant `(user_id, frame)` (`Receive::PerSource`).
+    /// Never resolves in other modes.
+    pub async fn recv_source(&mut self) -> Option<(String, AudioFrame)> {
+        match &mut self.incoming_source {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Whether the LiveKit room is still connected (for pool-bot health checks).
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 }
 
@@ -190,6 +240,81 @@ fn spawn_subscriber(
             }
         }
         // Event stream ended (e.g. room closed) → make sure the mixer stops too.
+        connected.store(false, Ordering::Relaxed);
+    });
+}
+
+/// Extract the Fluxer user id from a `user_<id>_<name>` LiveKit identity.
+fn user_id_from_identity(identity: &str) -> Option<String> {
+    identity
+        .strip_prefix("user_")
+        .and_then(|rest| rest.split_once('_').map(|(id, _)| id.to_string()))
+}
+
+/// Per-source variant of the subscriber: emit `(user_id, frame)` per participant
+/// instead of buffering + mixing. Used by the primary bot in per-user mode.
+fn spawn_subscriber_per_source(
+    mut events: mpsc::UnboundedReceiver<RoomEvent>,
+    tx: mpsc::Sender<(String, AudioFrame)>,
+    bot_user_id: Option<String>,
+    connected: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            match event {
+                RoomEvent::TrackSubscribed { track, participant, .. } => {
+                    let RemoteTrack::Audio(audio) = track else { continue };
+                    let identity = participant.identity().0;
+                    if let Some(bot) = &bot_user_id {
+                        if identity.contains(bot) {
+                            continue;
+                        }
+                    }
+                    let user = user_id_from_identity(&identity).unwrap_or_else(|| identity.clone());
+                    info!(participant = %identity, %user, "per-source: reading participant audio");
+                    spawn_track_reader_per_source(audio, user, tx.clone());
+                }
+                RoomEvent::Disconnected { reason } => {
+                    warn!(?reason, "disconnected from LiveKit room");
+                    connected.store(false, Ordering::Relaxed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        connected.store(false, Ordering::Relaxed);
+    });
+}
+
+/// Re-frame one participant's track to 20 ms frames tagged with `user`.
+fn spawn_track_reader_per_source(
+    audio: RemoteAudioTrack,
+    user: String,
+    tx: mpsc::Sender<(String, AudioFrame)>,
+) {
+    tokio::spawn(async move {
+        let mut stream = NativeAudioStream::new(audio.rtc_track(), SAMPLE_RATE as i32, CHANNELS as i32);
+        let mut acc: Vec<i16> = Vec::with_capacity(FRAME_LEN * 2);
+        while let Some(frame) = stream.next().await {
+            acc.extend_from_slice(&frame.data);
+            while acc.len() >= FRAME_LEN {
+                let chunk: Vec<i16> = acc.drain(..FRAME_LEN).collect();
+                let _ = tx.try_send((user.clone(), AudioFrame::from_stereo(&chunk)));
+            }
+        }
+    });
+}
+
+/// Publish-only bots still drain room events so the queue doesn't back up, and
+/// flip `connected` on disconnect.
+fn spawn_drainer(mut events: mpsc::UnboundedReceiver<RoomEvent>, connected: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let RoomEvent::Disconnected { reason } = event {
+                warn!(?reason, "disconnected from LiveKit room (publish-only)");
+                break;
+            }
+        }
         connected.store(false, Ordering::Relaxed);
     });
 }
