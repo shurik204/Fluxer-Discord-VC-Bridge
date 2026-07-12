@@ -100,7 +100,12 @@ impl DiscordVoice {
                 );
                 driver.add_global_event(
                     Event::Core(CoreEvent::VoiceTick),
-                    PerSourceReceiver { tx, ssrc_map },
+                    PerSourceReceiver {
+                        tx,
+                        ssrc_map,
+                        undecoded: AtomicU64::new(0),
+                        dropped: AtomicU64::new(0),
+                    },
                 );
             }
             Receive::None => {}
@@ -223,6 +228,11 @@ impl EventHandler for SsrcMap {
 struct PerSourceReceiver {
     tx: mpsc::Sender<(String, AudioFrame)>,
     ssrc_map: Arc<Mutex<HashMap<u32, u64>>>,
+    /// Speakers who transmitted but whose frame couldn't be decoded (packet loss
+    /// or E2EE/DAVE we can't decrypt) — a receive-side loss.
+    undecoded: AtomicU64,
+    /// Frames dropped because the forward channel was full (the loop fell behind).
+    dropped: AtomicU64,
 }
 
 #[async_trait]
@@ -231,14 +241,26 @@ impl EventHandler for PerSourceReceiver {
         if let EventContext::VoiceTick(tick) = ctx {
             let map = self.ssrc_map.lock().unwrap();
             for (ssrc, data) in &tick.speaking {
-                let Some(pcm) = &data.decoded_voice else { continue };
+                let Some(pcm) = &data.decoded_voice else {
+                    // In `speaking` (a packet arrived) but no PCM — decode failed.
+                    let n = self.undecoded.fetch_add(1, Ordering::Relaxed);
+                    if n % 250 == 0 {
+                        warn!(undecoded_total = n + 1, ssrc, "discord: speaker transmitting but frame not decoded (packet loss or E2EE/DAVE)");
+                    }
+                    continue;
+                };
                 let frame = if pcm.len() >= FRAME_LEN {
                     AudioFrame::from_stereo(pcm)
                 } else {
                     AudioFrame::from_mono(pcm)
                 };
                 let user = map.get(ssrc).map(|u| u.to_string()).unwrap_or_else(|| format!("ssrc:{ssrc}"));
-                let _ = self.tx.try_send((user, frame));
+                if self.tx.try_send((user, frame)).is_err() {
+                    let n = self.dropped.fetch_add(1, Ordering::Relaxed);
+                    if n % 250 == 0 {
+                        warn!(dropped_total = n + 1, "discord per-source forward queue full — dropping");
+                    }
+                }
             }
         }
         None

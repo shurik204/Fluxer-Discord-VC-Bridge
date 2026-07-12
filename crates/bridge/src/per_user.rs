@@ -110,6 +110,34 @@ enum PoolKind {
     Discord,
 }
 
+/// Where a routed frame ended up (diagnostics for the receive→publish path).
+#[derive(Default)]
+struct RouteStats {
+    pool: u32,
+    overflow: u32,
+    dropped: u32,
+}
+
+impl RouteStats {
+    fn record(&mut self, r: Routed) {
+        match r {
+            Routed::Pool => self.pool += 1,
+            Routed::Overflow => self.overflow += 1,
+            Routed::Dropped => self.dropped += 1,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pool == 0 && self.overflow == 0 && self.dropped == 0
+    }
+}
+
+enum Routed {
+    Pool,
+    Overflow,
+    Dropped,
+}
+
 /// Connect one bot to the channel, optionally as the *receiver* (`in_tx` set), so
 /// it forwards every speaker it hears into the shared per-side channel.
 async fn connect_bot(
@@ -346,11 +374,23 @@ impl SideManager {
     }
 
     /// Publish/play one frame as `user` — via their pool bot, or the overflow
-    /// mixer (→ Bridge bot) if they don't have one.
-    async fn route(&mut self, user: &str, frame: AudioFrame) {
+    /// mixer (→ Bridge bot) if they don't have one. Returns where it went (for
+    /// diagnostics).
+    async fn route(&mut self, user: &str, frame: AudioFrame) -> Routed {
         match self.assigned.get(user) {
-            Some((member, _)) => member.send_frame(frame).await,
-            None => self.overflow.push(user, frame),
+            Some((member, _)) => {
+                member.send_frame(frame).await;
+                Routed::Pool
+            }
+            None => {
+                self.overflow.push(user, frame);
+                // Overflow with no Bridge connected means the audio is dropped.
+                if self.bridge.is_some() {
+                    Routed::Overflow
+                } else {
+                    Routed::Dropped
+                }
+            }
         }
     }
 
@@ -540,13 +580,20 @@ pub async fn bridge_pair_per_user(
     let mut check = tokio::time::interval(EVAL_INTERVAL);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // Per-speaker frame accounting for the receive→publish path. Logged each
+    // check tick: ~75 frames per talking user per interval means 1:1 relay; a
+    // low/choppy count for a continuously-talking user localises the loss.
+    let mut d_stats: HashMap<String, RouteStats> = HashMap::new();
+    let mut f_stats: HashMap<String, RouteStats> = HashMap::new();
+
     let result = loop {
         tokio::select! {
             // Discord speakers → publish into Fluxer (skip our own bots → no echo).
             from_d = d_in_rx.recv() => match from_d {
                 Some((user, frame)) => {
                     if !d_bot_ids.contains(&user) {
-                        fluxer_side.route(&user, frame).await;
+                        let r = fluxer_side.route(&user, frame).await;
+                        d_stats.entry(user).or_default().record(r);
                     }
                 }
                 None => break Ok(()),
@@ -555,7 +602,8 @@ pub async fn bridge_pair_per_user(
             from_f = f_in_rx.recv() => match from_f {
                 Some((user, frame)) => {
                     if !f_bot_ids.contains(&user) {
-                        discord_side.route(&user, frame).await;
+                        let r = discord_side.route(&user, frame).await;
+                        f_stats.entry(user).or_default().record(r);
                     }
                 }
                 None => break Ok(()),
@@ -584,6 +632,20 @@ pub async fn bridge_pair_per_user(
                 discord_side.sync(&present_fluxer);
                 fluxer_side.prune_dead().await;
                 discord_side.prune_dead().await;
+
+                // Per-speaker frame accounting since the last tick.
+                for (user, s) in &d_stats {
+                    if !s.is_empty() {
+                        info!(target: "bridge::audit", %user, pool = s.pool, overflow = s.overflow, dropped = s.dropped, "discord→fluxer frames");
+                    }
+                }
+                for (user, s) in &f_stats {
+                    if !s.is_empty() {
+                        info!(target: "bridge::audit", %user, pool = s.pool, overflow = s.overflow, dropped = s.dropped, "fluxer→discord frames");
+                    }
+                }
+                d_stats.clear();
+                f_stats.clear();
 
                 if present_discord.is_empty() || present_fluxer.is_empty() {
                     info!(
