@@ -149,16 +149,17 @@ async fn connect_bot(
     url: &str,
     guild: &str,
     channel: &str,
+    own_ids: Vec<String>,
     in_tx: Option<mpsc::Sender<(String, AudioFrame)>>,
 ) -> Result<PoolMember> {
     let member = match kind {
         PoolKind::Fluxer => {
             let recv = in_tx.map_or(FluxerReceive::None, FluxerReceive::PerSource);
-            pool::connect_fluxer_pool(cred, url, guild, channel, recv).await?
+            pool::connect_fluxer_pool(cred, url, guild, channel, own_ids, recv).await?
         }
         PoolKind::Discord => {
             let recv = in_tx.map_or(DiscordReceive::None, DiscordReceive::PerSource);
-            pool::connect_discord_pool(cred, url, guild, channel, recv).await?
+            pool::connect_discord_pool(cred, url, guild, channel, own_ids, recv).await?
         }
     };
     Ok(member)
@@ -261,6 +262,11 @@ struct SideManager {
     bridge_cred: PoolBot,
     bridge: Option<PoolMember>,
     bridge_connecting: bool,
+    /// Every one of our bot ids on this side (all pool creds + the Bridge). Passed
+    /// to each listener so it never reads a sibling's track — a sibling only relays
+    /// the other platform's audio, so reading it is wasted decode/forward the loop
+    /// would drop anyway (and reading our own track would be feedback).
+    own_ids: Vec<String>,
     /// Shared channel every listener on this side forwards the speakers it hears
     /// into (tagged with the forwarding bot for dedup).
     in_tx: mpsc::Sender<SourceFrame>,
@@ -291,6 +297,9 @@ impl SideManager {
         jitter: usize,
     ) -> Self {
         let (ready_tx, ready_rx) = mpsc::channel(16);
+        // Static for the session: every configured pool credential plus the Bridge.
+        let mut own_ids: Vec<String> = creds.iter().map(|c| c.user_id.clone()).collect();
+        own_ids.push(bridge_cred.user_id.clone());
         Self {
             kind,
             gateway_url,
@@ -304,6 +313,7 @@ impl SideManager {
             bridge_cred,
             bridge: None,
             bridge_connecting: false,
+            own_ids,
             in_tx,
             overflow: OverflowMixer::new(MixStrategy::SoftClip, jitter),
             client,
@@ -359,12 +369,13 @@ impl SideManager {
             (self.kind, self.gateway_url.clone(), self.guild.clone(), self.channel.clone());
         // Every pool bot listens, tagging what it hears with its own id for dedup.
         let in_tx = Some(receiver_channel(cred.user_id.clone(), self.in_tx.clone()));
+        let own_ids = self.own_ids.clone();
         let tx = self.ready_tx.clone();
         let (client, fetch_api, fetch_token, label) =
             (self.client.clone(), self.fetch_api, self.fetch_token.clone(), self.source_label);
         tokio::spawn(async move {
             let member =
-                match tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect_bot(kind, &cred, &url, &guild, &channel, in_tx)).await {
+                match tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect_bot(kind, &cred, &url, &guild, &channel, own_ids, in_tx)).await {
                     Ok(Ok(m)) => {
                         dress_as_user(&client, fetch_api, &fetch_token, label, &m, &user).await;
                         Some(m)
@@ -389,10 +400,11 @@ impl SideManager {
         // As the sole listener (no pool bots on this side), the Bridge forwards
         // what it hears too — tagged with its own id, like any other listener.
         let in_tx = receiver.then(|| receiver_channel(self.bridge_cred.user_id.clone(), self.in_tx.clone()));
+        let own_ids = self.own_ids.clone();
         let (tx, cred, client) = (self.ready_tx.clone(), self.bridge_cred.clone(), self.client.clone());
         tokio::spawn(async move {
             let member =
-                match tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect_bot(kind, &cred, &url, &guild, &channel, in_tx)).await {
+                match tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect_bot(kind, &cred, &url, &guild, &channel, own_ids, in_tx)).await {
                     Ok(Ok(m)) => {
                         name_bridge(&client, &m).await;
                         info!("Bridge bot joined (overflow / shared voice)");

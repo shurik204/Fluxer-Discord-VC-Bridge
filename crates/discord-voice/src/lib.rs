@@ -13,7 +13,7 @@
 //!
 //! [Songbird]: https://docs.rs/songbird
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,6 +62,11 @@ pub struct DiscordVoice {
 impl DiscordVoice {
     /// Connect using the values a gateway hands back for a Discord voice join.
     /// `guild_id`/`channel_id`/`user_id` are the raw Discord snowflakes.
+    ///
+    /// `own_ids` are the user ids of *our* bots in this channel (this bot plus, in
+    /// per-user mode, its sibling pool bots and the Bridge). A `PerSource` receiver
+    /// skips forwarding their audio: a sibling that's playing the other side's
+    /// audio would otherwise be re-forwarded as a "speaker" the loop only drops.
     pub async fn connect(
         endpoint: &str,
         token: &str,
@@ -69,6 +74,7 @@ impl DiscordVoice {
         guild_id: u64,
         channel_id: u64,
         user_id: u64,
+        own_ids: Vec<String>,
         receive: Receive,
     ) -> anyhow::Result<Self> {
         let info = ConnectionInfo {
@@ -94,6 +100,9 @@ impl DiscordVoice {
             }
             Receive::PerSource(tx) => {
                 let ssrc_map: Arc<Mutex<HashMap<u32, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+                // Our own bots' user ids, so we don't re-forward a sibling's relayed
+                // audio (it'd be dropped downstream anyway — save the work).
+                let own_ids: HashSet<u64> = own_ids.iter().filter_map(|s| s.parse().ok()).collect();
                 driver.add_global_event(
                     Event::Core(CoreEvent::SpeakingStateUpdate),
                     SsrcMap(ssrc_map.clone()),
@@ -103,6 +112,7 @@ impl DiscordVoice {
                     PerSourceReceiver {
                         tx,
                         ssrc_map,
+                        own_ids,
                         undecoded: AtomicU64::new(0),
                         dropped: AtomicU64::new(0),
                     },
@@ -228,6 +238,9 @@ impl EventHandler for SsrcMap {
 struct PerSourceReceiver {
     tx: mpsc::Sender<(String, AudioFrame)>,
     ssrc_map: Arc<Mutex<HashMap<u32, u64>>>,
+    /// Our own bots' user ids; their audio is skipped (a sibling relay we'd only
+    /// drop downstream). Unmapped SSRCs still forward and are filtered by user id.
+    own_ids: HashSet<u64>,
     /// Speakers who transmitted but whose frame couldn't be decoded (packet loss
     /// or E2EE/DAVE we can't decrypt) — a receive-side loss.
     undecoded: AtomicU64,
@@ -241,6 +254,13 @@ impl EventHandler for PerSourceReceiver {
         if let EventContext::VoiceTick(tick) = ctx {
             let map = self.ssrc_map.lock().unwrap();
             for (ssrc, data) in &tick.speaking {
+                let uid = map.get(ssrc).copied();
+                // Skip our own bots (a sibling relaying the other side's audio):
+                // decoding + forwarding it just to drop it downstream is wasted work
+                // that scales with the pool size. Checked before decode.
+                if uid.is_some_and(|u| self.own_ids.contains(&u)) {
+                    continue;
+                }
                 let Some(pcm) = &data.decoded_voice else {
                     // In `speaking` (a packet arrived) but no PCM — decode failed.
                     let n = self.undecoded.fetch_add(1, Ordering::Relaxed);
@@ -254,7 +274,7 @@ impl EventHandler for PerSourceReceiver {
                 } else {
                     AudioFrame::from_mono(pcm)
                 };
-                let user = map.get(ssrc).map(|u| u.to_string()).unwrap_or_else(|| format!("ssrc:{ssrc}"));
+                let user = uid.map(|u| u.to_string()).unwrap_or_else(|| format!("ssrc:{ssrc}"));
                 if self.tx.try_send((user, frame)).is_err() {
                     let n = self.dropped.fetch_add(1, Ordering::Relaxed);
                     if n % 250 == 0 {

@@ -81,7 +81,7 @@ async fn probe() -> anyhow::Result<()> {
     let fluxer = FluxerVoice::connect(
         &voice.endpoint,
         &voice.token,
-        None,
+        Vec::new(),
         fluxer_voice::Receive::Mixed { strategy: MixStrategy::default(), jitter_frames: 2 },
     )
     .await?;

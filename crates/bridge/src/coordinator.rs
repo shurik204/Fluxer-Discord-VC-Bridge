@@ -169,6 +169,8 @@ async fn bridge_pair(
         d_guild.parse().context("DISCORD_GUILD_ID must be numeric")?,
         pair.discord_channel.parse().context("Discord channel id must be numeric")?,
         user_id,
+        // Mixed mode has no pool siblings; Songbird never feeds our own playback back.
+        Vec::new(),
         Receive::Mixed(strategy),
     )
     .await?;
@@ -181,7 +183,8 @@ async fn bridge_pair(
     let mut fluxer = FluxerVoice::connect(
         &fvc.endpoint,
         &fvc.token,
-        cfg.value("FLUXER_APPLICATION_ID"),
+        // Just our own id — enough to skip our own/ghost participant in mixed mode.
+        cfg.value("FLUXER_APPLICATION_ID").into_iter().collect(),
         fluxer_voice::Receive::Mixed { strategy, jitter_frames: cfg.jitter_frames },
     )
     .await?;

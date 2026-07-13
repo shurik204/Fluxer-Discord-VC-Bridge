@@ -63,11 +63,15 @@ impl FluxerVoice {
     /// Connect to the LiveKit room and start publishing + mixing.
     ///
     /// `endpoint`/`token` come straight from the gateway's `VOICE_SERVER_UPDATE`.
-    /// `bot_user_id` (the bot's own id) lets us ignore our own/ghost participants.
+    /// `own_ids` are the user ids of *our* bots on this side — this bot plus, in
+    /// per-user mode, its sibling pool bots and the Bridge. We never read their
+    /// tracks: a sibling is just relaying the other platform's audio, so reading it
+    /// would decode + forward a copy the loop only drops (wasted work that scales
+    /// with the pool size), and reading our own track would be feedback.
     pub async fn connect(
         endpoint: &str,
         token: &str,
-        bot_user_id: Option<String>,
+        own_ids: Vec<String>,
         receive: Receive,
     ) -> anyhow::Result<Self> {
         let (room, room_events) = Room::connect(endpoint, token, RoomOptions::default()).await?;
@@ -117,13 +121,13 @@ impl FluxerVoice {
         match receive {
             Receive::Mixed { strategy, jitter_frames } => {
                 let buffers: Buffers = Arc::new(Mutex::new(HashMap::new()));
-                spawn_subscriber(room_events, buffers.clone(), jitter_frames, bot_user_id, connected.clone());
+                spawn_subscriber(room_events, buffers.clone(), jitter_frames, own_ids, connected.clone());
                 let (tx, rx) = mpsc::channel::<AudioFrame>(64);
                 spawn_mixer(buffers, tx, strategy, connected.clone());
                 incoming = Some(rx);
             }
             Receive::PerSource(tx) => {
-                spawn_subscriber_per_source(room_events, tx, bot_user_id, connected.clone());
+                spawn_subscriber_per_source(room_events, tx, own_ids, connected.clone());
             }
             Receive::None => spawn_drainer(room_events, connected.clone()),
         }
@@ -218,7 +222,7 @@ fn spawn_subscriber(
     mut events: mpsc::UnboundedReceiver<RoomEvent>,
     buffers: Buffers,
     jitter_frames: usize,
-    bot_user_id: Option<String>,
+    own_ids: Vec<String>,
     connected: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
@@ -227,13 +231,11 @@ fn spawn_subscriber(
                 RoomEvent::TrackSubscribed { track, publication, participant } => {
                     let RemoteTrack::Audio(audio) = track else { continue };
                     let identity = participant.identity().0;
-                    // Ignore our own/ghost participants (LiveKit identity embeds
-                    // the user id as `user_<id>_<name>`) to avoid feedback.
-                    if let Some(bot) = &bot_user_id {
-                        if identity.contains(bot) {
-                            debug!(%identity, "skipping own/ghost participant");
-                            continue;
-                        }
+                    // Skip our own bots' tracks (self, ghost, or a sibling relay) to
+                    // avoid feedback and redundant decoding.
+                    if is_own_participant(&identity, &own_ids) {
+                        debug!(%identity, "skipping own/sibling bot participant");
+                        continue;
                     }
                     let key = publication.sid().to_string();
                     info!(participant = %identity, sid = %key, "subscribed to audio track");
@@ -265,12 +267,23 @@ fn user_id_from_identity(identity: &str) -> Option<String> {
         .and_then(|rest| rest.split_once('_').map(|(id, _)| id.to_string()))
 }
 
+/// Whether a participant identity belongs to one of *our* bots (this bot, a ghost
+/// of it, or a sibling pool bot / the Bridge). Compares the extracted user id
+/// exactly; falls back to a substring test only for identities that don't parse,
+/// so a real user id can't be masked by another that contains it as a substring.
+fn is_own_participant(identity: &str, own_ids: &[String]) -> bool {
+    match user_id_from_identity(identity) {
+        Some(id) => own_ids.iter().any(|o| *o == id),
+        None => own_ids.iter().any(|o| identity.contains(o)),
+    }
+}
+
 /// Per-source variant of the subscriber: emit `(user_id, frame)` per participant
 /// instead of buffering + mixing. Used by the primary bot in per-user mode.
 fn spawn_subscriber_per_source(
     mut events: mpsc::UnboundedReceiver<RoomEvent>,
     tx: mpsc::Sender<(String, AudioFrame)>,
-    bot_user_id: Option<String>,
+    own_ids: Vec<String>,
     connected: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
@@ -279,10 +292,12 @@ fn spawn_subscriber_per_source(
                 RoomEvent::TrackSubscribed { track, participant, .. } => {
                     let RemoteTrack::Audio(audio) = track else { continue };
                     let identity = participant.identity().0;
-                    if let Some(bot) = &bot_user_id {
-                        if identity.contains(bot) {
-                            continue;
-                        }
+                    // Don't read our own bots' tracks: a sibling pool bot is only
+                    // relaying the other side's audio, so reading it would decode +
+                    // forward a copy the loop just drops (waste that grows with the
+                    // pool); our own track would be feedback.
+                    if is_own_participant(&identity, &own_ids) {
+                        continue;
                     }
                     let user = user_id_from_identity(&identity).unwrap_or_else(|| identity.clone());
                     info!(participant = %identity, %user, "per-source: reading participant audio");
@@ -388,7 +403,22 @@ fn spawn_mixer(
 
 #[cfg(test)]
 mod tests {
-    use super::user_id_from_identity;
+    use super::{is_own_participant, user_id_from_identity};
+
+    #[test]
+    fn own_participant_matches_by_exact_id_not_substring() {
+        let own = vec!["123".to_string(), "999".to_string()];
+        // Our own / sibling bot — exact id match.
+        assert!(is_own_participant("user_123_alice", &own));
+        assert!(is_own_participant("user_999_bridge", &own));
+        // A real user whose id merely *contains* one of ours must NOT be skipped.
+        assert!(!is_own_participant("user_1234_bob", &own));
+        assert!(!is_own_participant("user_9_carol", &own));
+        // Unknown participant.
+        assert!(!is_own_participant("user_555_dave", &own));
+        // Empty set never skips.
+        assert!(!is_own_participant("user_123_alice", &[]));
+    }
 
     #[test]
     fn parses_user_id_from_livekit_identity() {

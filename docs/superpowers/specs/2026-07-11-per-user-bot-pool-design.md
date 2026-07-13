@@ -32,9 +32,13 @@ constraints).
   needed: overflow (present users > effective pool size), or as the sole ears+voice on
   a side with no pool bots. `OverflowMixer` mixes overflow into the Bridge voice on a
   20 ms clock. Own-bot ids are filtered from the shared channels to prevent echo. Dead
-  bots pruned + reconnected; clean teardown (drains in-flight connects). Tradeoffs:
-  ~1–2 s before a new arrival's bot (or the overflow Bridge) appears; listening is
-  redundant, so each side's receive bandwidth scales with its pool size.
+  bots pruned + reconnected; clean teardown (drains in-flight connects). Each
+  listener is given the full set of our own bot ids and **skips their tracks** — a
+  sibling only relays the other platform's audio, so reading it would be wasted
+  decode/forward the dedup drops anyway. So redundant listening costs N× the *human*
+  tracks, not N² (the pool bots don't decode each other). Tradeoffs: ~1–2 s before a
+  new arrival's bot (or the overflow Bridge) appears; receive cost still grows with
+  pool size × humans.
 - `discord-voice` / `fluxer-voice` — `Receive::PerSource(Sender)` now forwards to a
   caller-owned channel (was an internal `recv_source`), so the receiver role can move
   between bots feeding one stable pipe. `pool::connect_*_pool` take a `Receive`.

@@ -67,12 +67,14 @@ impl PoolMember {
 
 /// Connect a Fluxer pool bot to `channel`. `receive` is `None` for the usual
 /// publish-only bot, or `PerSource(tx)` to also make it the side's *receiver*
-/// (forwarding Fluxer speakers to `tx`).
+/// (forwarding Fluxer speakers to `tx`). `own_ids` are all of our bots on this
+/// side, whose tracks a receiver must not read (self-feedback / sibling relays).
 pub async fn connect_fluxer_pool(
     bot: &PoolBot,
     gateway_url: &str,
     guild: &str,
     channel: &str,
+    own_ids: Vec<String>,
     receive: FluxerReceive,
 ) -> Result<PoolMember> {
     let mut cfg = GatewayConfig::new(gateway_url, bot.token.clone());
@@ -80,7 +82,7 @@ pub async fn connect_fluxer_pool(
     let gw = Gateway::connect(cfg).await?;
     gw.wait_ready().await;
     let vc = gw.join_and_get_server(guild, channel).await.context("Fluxer pool bot join")?;
-    let voice = FluxerVoice::connect(&vc.endpoint, &vc.token, Some(bot.user_id.clone()), receive).await?;
+    let voice = FluxerVoice::connect(&vc.endpoint, &vc.token, own_ids, receive).await?;
     Ok(PoolMember::Fluxer {
         voice,
         _gw: gw,
@@ -92,12 +94,14 @@ pub async fn connect_fluxer_pool(
 
 /// Connect a Discord pool bot to `channel`. `receive` is `None` for the usual
 /// play-only bot, or `PerSource(tx)` to also make it the side's *receiver*
-/// (forwarding Discord speakers to `tx`).
+/// (forwarding Discord speakers to `tx`). `own_ids` are all of our bots in this
+/// channel, whose audio a receiver must not re-forward (self / sibling relays).
 pub async fn connect_discord_pool(
     bot: &PoolBot,
     gateway_url: &str,
     guild: &str,
     channel: &str,
+    own_ids: Vec<String>,
     receive: DiscordReceive,
 ) -> Result<PoolMember> {
     let mut cfg = GatewayConfig::new(gateway_url, bot.token.clone());
@@ -113,6 +117,7 @@ pub async fn connect_discord_pool(
         guild.parse().context("guild id must be numeric")?,
         channel.parse().context("channel id must be numeric")?,
         bot.user_id.parse().context("pool bot user id must be numeric")?,
+        own_ids,
         receive,
     )
     .await?;
