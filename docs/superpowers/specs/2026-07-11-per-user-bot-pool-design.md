@@ -53,6 +53,12 @@ constraints).
   normal per-route rate limit, not the strict global `PATCH /users/@me` cap, and we
   only set once per assignment). Fluxer's avatar CDN/route is a guess — attempted and
   skipped on failure.
+- **Proactive presence** — the coordinator bridges a name-matched channel as soon
+  as **either** side has a human (not only when both do), and tears down only when
+  **both** empty. So a lone speaker on one side is immediately cloned onto the other
+  platform, where people see someone is present before anyone on their own side
+  joins. (Audio to that clone is live right away Discord→Fluxer, where the Bridge is
+  always the ears; Fluxer→Discord it goes live once a Discord human joins.)
 - `coordinator.rs` dispatches to per-user mode whenever any pool bot is configured.
 - Names verified live earlier via the guild-nickname REST path (`name_probe`).
 

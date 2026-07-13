@@ -730,11 +730,11 @@ pub async fn bridge_pair_per_user(
                 d_stats.clear();
                 f_stats.clear();
 
-                if present_discord.is_empty() || present_fluxer.is_empty() {
+                if present_discord.is_empty() && present_fluxer.is_empty() {
                     info!(
                         d_humans = present_discord.len(),
                         f_humans = present_fluxer.len(),
-                        "a side emptied — ending bridge"
+                        "both sides empty — ending bridge"
                     );
                     break Ok(());
                 }

@@ -1,10 +1,12 @@
 //! Auto-discovery coordinator.
 //!
 //! Keeps a long-lived gateway open to each server, watches their voice channels,
-//! and — for the first channel **name that exists on both sides with humans in
-//! both** — joins both and bridges audio. When either side empties (or a leg
-//! dies), it tears the bridge down and returns to watching. Only one pair is
-//! bridged at a time, since a bot can occupy just one voice channel per server.
+//! and — for the first channel **name that exists on both sides with a human on
+//! either** — joins both and bridges audio, cloning each speaker onto the other
+//! platform so people there see someone is present even before anyone on their own
+//! side joins. When **both** sides empty (or a leg dies), it tears the bridge down
+//! and returns to watching. Only one pair is bridged at a time, since a bot can
+//! occupy just one voice channel per server.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -66,7 +68,7 @@ pub async fn run(cfg: &Config, mut signal: crate::shutdown::Signal) -> Result<()
                     name = %pair.name,
                     discord_channel = %pair.discord_channel,
                     fluxer_channel = %pair.fluxer_channel,
-                    "matched channel populated on both sides — bridging"
+                    "matched channel populated on at least one side — bridging"
                 );
                 let session = if per_user_mode {
                     crate::per_user::bridge_pair_per_user(
@@ -113,18 +115,18 @@ fn normalize(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-/// First voice-channel name present on both sides with ≥1 human in each.
+/// First voice-channel **name that exists on both platforms** with ≥1 human on
+/// **either** side. The name must exist on both (we need a real channel to clone
+/// into), but only one side needs a person: we bridge proactively so that person
+/// is cloned onto the other platform and shows as present there.
 fn find_active_pair(discord: &Gateway, d_guild: &str, fluxer: &Gateway, f_guild: &str) -> Option<Pair> {
     let fluxer_channels = fluxer.voice_channels(f_guild);
     let fluxer_by_name: HashMap<String, &_> =
         fluxer_channels.iter().map(|c| (normalize(&c.name), c)).collect();
 
     for d in discord.voice_channels(d_guild) {
-        if d.humans == 0 {
-            continue;
-        }
         if let Some(f) = fluxer_by_name.get(&normalize(&d.name)) {
-            if f.humans > 0 {
+            if d.humans > 0 || f.humans > 0 {
                 return Some(Pair {
                     name: d.name.clone(),
                     discord_channel: d.id.clone(),
@@ -216,8 +218,8 @@ async fn bridge_pair(
                 }
                 let d_humans = humans_in(discord_gw, d_guild, &pair.discord_channel);
                 let f_humans = humans_in(fluxer_gw, f_guild, &pair.fluxer_channel);
-                if d_humans == 0 || f_humans == 0 {
-                    info!(d_humans, f_humans, "a side emptied — ending bridge");
+                if d_humans == 0 && f_humans == 0 {
+                    info!(d_humans, f_humans, "both sides empty — ending bridge");
                     break Ok(());
                 }
             }
