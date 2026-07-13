@@ -9,3 +9,6 @@
 # OS / editor
 Thumbs.db
 .DS_Store
+
+# Local working docs (design specs / plans scaffolded by tooling — not for the repo)
+/docs/superpowers/
