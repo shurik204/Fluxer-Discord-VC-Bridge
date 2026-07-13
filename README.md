@@ -6,8 +6,10 @@ Talk in a Discord voice channel and be heard in the matching Fluxer channel — 
 the other way around.
 
 It **discovers channels by name**: whenever a voice channel with the same name
-exists on both servers and has people on both sides, the bot joins both and bridges
-them, then leaves when a side empties. You configure the two *servers*, not
+exists on both servers and has **someone on either side**, the bot joins both and
+bridges them, leaving only once **both** sides are empty. (With per-user pool bots
+this means a lone speaker is cloned onto the other platform right away, so people
+there see someone is present before they join.) You configure the two *servers*, not
 individual channels.
 
 > **Status:** working against hosted **fluxer.app**. Fluxer's bot and voice APIs
@@ -21,10 +23,10 @@ individual channels.
   speaker is re-voiced by their *own* bot wearing their name and avatar (best-effort),
   tagged with their home side (e.g. `Rune (discord)`), instead of collapsing into one
   mixed relay voice. Bots track who's in the channel: one appears named after each
-  person when they join and leaves when they do. One of them quietly does the
-  listening, so a standalone **`Bridge`** bot only appears when it's actually needed —
-  to carry *overflow* (more people than pool bots), and it mixes the extras so no audio
-  is ever dropped.
+  person when they join and leaves when they do. Every pool bot also *listens*, so no
+  single bot leaving ever pauses the audio, and a standalone **`Bridge`** bot only
+  appears when it's actually needed — to carry *overflow* (more people than pool
+  bots), mixing the extras so no audio is ever dropped.
 - **Name-based auto-discovery** — matches voice channels by name (case-insensitive,
   whitespace-trimmed) across both servers, joining and leaving dynamically as people
   come and go.
@@ -53,7 +55,7 @@ gateway client drives both sides: it performs the `VOICE_STATE_UPDATE` →
 `VOICE_SERVER_UPDATE` handshake to obtain each side's voice server (Discord's voice
 endpoint, or Fluxer's LiveKit URL + access token).
 
-With **pool bots** configured, the primary bots instead receive *per speaker*, and
+With **pool bots** configured, the bridge receives *per speaker* instead of mixed, and
 each remote speaker is routed to a dedicated pool bot that joins the same channel and
 takes that speaker's display name (set via the guild-nickname REST endpoint, since
 LiveKit participant renames are blocked by Fluxer). The result: Discord speakers show
@@ -133,9 +135,14 @@ and **Speak**. Configuring *any* pool bot switches the bridge into per-user mode
 
 A pool bot connects **when a person joins** the channel — named + avatared after them
 immediately, not on their first word — and disconnects when they leave, so the bots you
-see mirror who's actually in the channel. One connected pool bot also does the
-**listening** for that side (it forwards everyone it hears across the bridge), so there's
-no idle relay bot cluttering the channel.
+see mirror who's actually in the channel. **Every** pool bot also *listens* and forwards
+what it hears across the bridge; the bridge de-duplicates so each speaker is relayed once,
+and fails over to another listener within ~100 ms if the bot that was carrying them
+leaves. Redundant listening means no idle relay bot **and** no audio gap when one drops.
+
+Because the bridge starts as soon as **either** side has someone (and runs until both are
+empty), a person alone on one platform is cloned onto the other right away — so people
+opening the channel there see who's already present, before they join.
 
 A standalone **`Bridge`** bot only joins when it's genuinely needed:
 
