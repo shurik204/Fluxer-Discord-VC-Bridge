@@ -10,14 +10,13 @@ use fluxer_gateway::{Gateway, GatewayConfig};
 use fluxer_voice::{FluxerVoice, Receive as FluxerReceive};
 
 use crate::config::PoolBot;
-use crate::nick;
 
 /// A connected pool bot representing one remote user on one platform.
 pub enum PoolMember {
     /// Publishes one Discord user's audio into Fluxer (shows as that user).
-    Fluxer { voice: FluxerVoice, _gw: Gateway, token: String, app_id: String, guild: String },
+    Fluxer { voice: FluxerVoice, _gw: Gateway, guild: String },
     /// Plays one Fluxer user's audio into Discord (shows as that user).
-    Discord { voice: DiscordVoice, _gw: Gateway, token: String, app_id: String, guild: String },
+    Discord { voice: DiscordVoice, _gw: Gateway, guild: String },
 }
 
 impl PoolMember {
@@ -26,20 +25,6 @@ impl PoolMember {
         match self {
             PoolMember::Fluxer { voice, .. } => voice.send_frame(frame).await,
             PoolMember::Discord { voice, .. } => voice.send_frame(frame),
-        }
-    }
-
-    /// `(api_base, token, guild, bot_user_id)` needed to PATCH this bot's own
-    /// nickname — cloned so the caller can set it from a spawned task without
-    /// holding the `PoolMember`.
-    pub fn nick_target(&self) -> (&'static str, String, String, String) {
-        match self {
-            PoolMember::Fluxer { token, app_id, guild, .. } => {
-                (nick::FLUXER_API, token.clone(), guild.clone(), app_id.clone())
-            }
-            PoolMember::Discord { token, app_id, guild, .. } => {
-                (nick::DISCORD_API, token.clone(), guild.clone(), app_id.clone())
-            }
         }
     }
 
@@ -86,8 +71,6 @@ pub async fn connect_fluxer_pool(
     Ok(PoolMember::Fluxer {
         voice,
         _gw: gw,
-        token: bot.token.clone(),
-        app_id: bot.user_id.clone(),
         guild: guild.to_string(),
     })
 }
@@ -124,8 +107,6 @@ pub async fn connect_discord_pool(
     Ok(PoolMember::Discord {
         voice,
         _gw: gw,
-        token: bot.token.clone(),
-        app_id: bot.user_id.clone(),
         guild: guild.to_string(),
     })
 }

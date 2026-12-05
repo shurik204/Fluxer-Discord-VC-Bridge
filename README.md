@@ -112,13 +112,20 @@ the complete, commented list). The essentials:
 |---|---|
 | `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_GUILD_ID` | Discord bot + server |
 | `FLUXER_BOT_TOKEN`, `FLUXER_APPLICATION_ID`, `FLUXER_GUILD_ID` | Fluxer bot + server |
-| `FLUXER_GATEWAY_URL` | `wss://gateway.fluxer.app/?v=1&encoding=json` |
+| `FLUXER_HOST` | Fluxer instance hostname, such as `fluxer.com` |
 | `BRIDGE_MIX_STRATEGY` | `saturating_sum` (default), `average`, or `soft_clip` |
 | `BRIDGE_JITTER_FRAMES` | per-speaker buffer depth (latency ↔ robustness) |
 | `{DISCORD,FLUXER}_POOL_TOKEN_<speaker_id>`, `{DISCORD,FLUXER}_POOL_APP_ID_<speaker_id>` | optional bot credentials keyed by the speaker's user ID on the opposite platform |
 | `RUST_LOG`, `BRIDGE_LOG_DIR` | log filter and output directory |
 
 Voice channels are discovered by name, so there are no channel IDs to configure.
+
+For a custom Fluxer instance, set `FLUXER_HOST` to the hostname that serves its
+`/.well-known/fluxer` document. The bridge discovers the WebSocket gateway, public
+REST API, and avatar media base from that document. Bare hostnames use HTTPS.
+You can provide an HTTP origin for local development, such as `http://localhost:8080`.
+If you previously set `FLUXER_GATEWAY_URL`, replace that line with `FLUXER_HOST`
+and use your instance's discovery host.
 
 ### Per-user identity (pool bots)
 

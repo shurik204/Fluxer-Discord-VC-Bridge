@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use bridge_core::{mix_into, AudioFrame, MixStrategy, SourceBuffer};
 use discord_voice::Receive as DiscordReceive;
-use fluxer_gateway::Gateway;
+use fluxer_gateway::{FluxerEndpoints, Gateway};
 use fluxer_voice::Receive as FluxerReceive;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -237,6 +237,14 @@ fn receiver_channel(
     tx
 }
 
+#[derive(Clone)]
+struct SpeakerProfiles {
+    api: String,
+    media: String,
+    token: String,
+    platform: &'static str,
+}
+
 /// Manages every bot in **one** channel: per-user pool bots (all of which also
 /// listen), and an on-demand standalone "Bridge" bot for unmatched speakers and
 /// for listening when there are no pool bots in the channel.
@@ -265,10 +273,9 @@ struct SideManager {
     in_tx: mpsc::Sender<SourceFrame>,
     overflow: OverflowMixer,
     client: reqwest::Client,
-    /// Source-platform API + token, to look up a speaker's profile.
-    fetch_api: &'static str,
-    fetch_token: String,
-    source_label: &'static str,
+    profiles: SpeakerProfiles,
+    /// REST API for updating bots on this side.
+    bot_api: String,
     ready_tx: mpsc::Sender<Ready>,
     ready_rx: mpsc::Receiver<Ready>,
 }
@@ -284,9 +291,8 @@ impl SideManager {
         bridge_cred: PoolBot,
         in_tx: mpsc::Sender<SourceFrame>,
         client: reqwest::Client,
-        fetch_api: &'static str,
-        fetch_token: String,
-        source_label: &'static str,
+        profiles: SpeakerProfiles,
+        bot_api: String,
         jitter: usize,
     ) -> Self {
         let (ready_tx, ready_rx) = mpsc::channel(16);
@@ -308,9 +314,8 @@ impl SideManager {
             in_tx,
             overflow: OverflowMixer::new(MixStrategy::SoftClip, jitter),
             client,
-            fetch_api,
-            fetch_token,
-            source_label,
+            profiles,
+            bot_api,
             ready_tx,
             ready_rx,
         }
@@ -373,13 +378,13 @@ impl SideManager {
         let in_tx = receiver_channel(cred.user_id.clone(), self.in_tx.clone());
         let own_ids = self.own_ids.clone();
         let tx = self.ready_tx.clone();
-        let (client, fetch_api, fetch_token, label) =
-            (self.client.clone(), self.fetch_api, self.fetch_token.clone(), self.source_label);
+        let (client, profiles, bot_api) =
+            (self.client.clone(), self.profiles.clone(), self.bot_api.clone());
         tokio::spawn(async move {
             let member =
                 match tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect_bot(kind, &cred, &url, &guild, &channel, own_ids, in_tx)).await {
                     Ok(Ok(m)) => {
-                        dress_as_user(&client, fetch_api, &fetch_token, label, &m, &user).await;
+                        dress_as_user(&client, &profiles, &bot_api, &cred, &guild, &user).await;
                         Some(m)
                     }
                     Ok(Err(e)) => {
@@ -408,11 +413,12 @@ impl SideManager {
         let in_tx = receiver_channel(self.bridge_cred.user_id.clone(), self.in_tx.clone());
         let own_ids = self.own_ids.clone();
         let (tx, cred, client) = (self.ready_tx.clone(), self.bridge_cred.clone(), self.client.clone());
+        let bot_api = self.bot_api.clone();
         tokio::spawn(async move {
             let member =
                 match tokio::time::timeout(POOL_CONNECT_TIMEOUT, connect_bot(kind, &cred, &url, &guild, &channel, own_ids, in_tx)).await {
                     Ok(Ok(m)) => {
-                        name_bridge(&client, &m).await;
+                        name_bridge(&client, &bot_api, &cred, &guild).await;
                         info!("Bridge bot joined (overflow / shared voice)");
                         Some(m)
                     }
@@ -538,27 +544,27 @@ impl SideManager {
 /// Set a pool bot's nickname + avatar to match the user it voices (best-effort).
 async fn dress_as_user(
     client: &reqwest::Client,
-    fetch_api: &str,
-    fetch_token: &str,
-    source_label: &str,
-    member: &PoolMember,
+    profiles: &SpeakerProfiles,
+    bot_api: &str,
+    bot: &PoolBot,
+    guild: &str,
     user: &str,
 ) {
-    let profile = match nick::fetch_user_profile(client, fetch_api, fetch_token, user).await {
+    let profile = match nick::fetch_user_profile(client, &profiles.api, &profiles.token, user).await {
         Ok(p) => p,
         Err(e) => {
-            warn!(%user, error = %e, "could not fetch speaker profile; leaving bot identity");
+            warn!(%user, platform = profiles.platform, api = %profiles.api, error = %e,
+                "could not fetch speaker profile; leaving bot identity");
             return;
         }
     };
-    let (api, token, guild, bot_id) = member.nick_target();
-    let nickname = decorated_nick(&profile.name, source_label);
-    match nick::set_nickname(client, api, &token, &guild, &bot_id, &nickname).await {
+    let nickname = decorated_nick(&profile.name, profiles.platform);
+    match nick::set_nickname(client, bot_api, &bot.token, guild, &bot.user_id, &nickname).await {
         Ok(()) => info!(%user, nick = %nickname, "pool bot now voicing user"),
         Err(e) => warn!(%user, nick = %nickname, error = %e, "could not set pool bot nickname"),
     }
     if let Some(hash) = profile.avatar_hash {
-        match nick::set_guild_avatar_from(client, fetch_api, api, &token, &guild, user, &hash).await {
+        match nick::set_guild_avatar_from(client, &profiles.media, bot_api, &bot.token, guild, user, &hash).await {
             Ok(()) => debug!(%user, "pool bot avatar set to match user"),
             Err(e) => debug!(%user, error = %e, "avatar copy skipped (best-effort)"),
         }
@@ -566,9 +572,8 @@ async fn dress_as_user(
 }
 
 /// Name the standalone bot "Bridge" (best-effort).
-async fn name_bridge(client: &reqwest::Client, member: &PoolMember) {
-    let (api, token, guild, bot_id) = member.nick_target();
-    if let Err(e) = nick::set_nickname(client, api, &token, &guild, &bot_id, BRIDGE_NAME).await {
+async fn name_bridge(client: &reqwest::Client, api: &str, bot: &PoolBot, guild: &str) {
+    if let Err(e) = nick::set_nickname(client, api, &bot.token, guild, &bot.user_id, BRIDGE_NAME).await {
         debug!(error = %e, "could not name Bridge bot (best-effort)");
     }
 }
@@ -579,8 +584,10 @@ fn humans_present(gw: &Gateway, guild: &str, channel: &str, bots: &HashSet<Strin
 }
 
 /// Per-user variant of `bridge_pair`, with the Bridge bot as the shared fallback.
+#[allow(clippy::too_many_arguments)]
 pub async fn bridge_pair_per_user(
     cfg: &Config,
+    endpoints: &FluxerEndpoints,
     discord_gw: &Gateway,
     d_guild: &str,
     fluxer_gw: &Gateway,
@@ -589,7 +596,6 @@ pub async fn bridge_pair_per_user(
     mut signal: crate::shutdown::Signal,
 ) -> Result<()> {
     let d_url = cfg.value("DISCORD_GATEWAY_URL").unwrap_or_else(|| DISCORD_GATEWAY_DEFAULT.into());
-    let f_url = cfg.value("FLUXER_GATEWAY_URL").context("FLUXER_GATEWAY_URL is required")?;
     let d_token = cfg.value("DISCORD_BOT_TOKEN").context("DISCORD_BOT_TOKEN is required")?;
     let f_token = cfg.value("FLUXER_BOT_TOKEN").context("FLUXER_BOT_TOKEN is required")?;
     let d_app = cfg.value("DISCORD_APPLICATION_ID").context("DISCORD_APPLICATION_ID is required")?;
@@ -619,16 +625,20 @@ pub async fn bridge_pair_per_user(
     // hears Fluxer speakers → f_in. Names looked up on Discord (its speakers).
     let mut fluxer_side = SideManager::new(
         PoolKind::Fluxer,
-        f_url.clone(),
+        endpoints.gateway.clone(),
         f_guild,
         &pair.fluxer_channel,
         fluxer_bots.clone(),
         PoolBot { token: f_token.clone(), user_id: f_app.clone() },
         f_in_tx,
         client.clone(),
-        nick::DISCORD_API,
-        d_token.clone(),
-        "discord",
+        SpeakerProfiles {
+            api: nick::DISCORD_API.into(),
+            media: nick::DISCORD_MEDIA.into(),
+            token: d_token.clone(),
+            platform: "discord",
+        },
+        endpoints.api.clone(),
         cfg.jitter_frames,
     );
     // Discord channel: pool bots play Fluxer users into Discord; the receiver
@@ -642,9 +652,13 @@ pub async fn bridge_pair_per_user(
         PoolBot { token: d_token, user_id: d_app },
         d_in_tx,
         client.clone(),
-        nick::FLUXER_API,
-        f_token,
-        "fluxer",
+        SpeakerProfiles {
+            api: endpoints.api.clone(),
+            media: endpoints.media.clone(),
+            token: f_token,
+            platform: "fluxer",
+        },
+        nick::DISCORD_API.into(),
         cfg.jitter_frames,
     );
 
@@ -779,9 +793,13 @@ mod tests {
             PoolBot { token: "default-token".into(), user_id: "6666".into() },
             in_tx,
             reqwest::Client::new(),
-            nick::DISCORD_API,
-            "token".into(),
-            "discord",
+            SpeakerProfiles {
+                api: nick::DISCORD_API.into(),
+                media: nick::DISCORD_MEDIA.into(),
+                token: "token".into(),
+                platform: "discord",
+            },
+            "https://example.test/api/v1".into(),
             1,
         );
 

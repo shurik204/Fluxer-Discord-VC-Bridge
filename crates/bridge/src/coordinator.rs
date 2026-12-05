@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use discord_voice::{DiscordVoice, Receive};
-use fluxer_gateway::{Gateway, GatewayConfig};
+use fluxer_gateway::{FluxerEndpoints, Gateway, GatewayConfig};
 use fluxer_voice::FluxerVoice;
 use tracing::{error, info};
 
@@ -29,15 +29,16 @@ pub async fn run(cfg: &Config, mut signal: crate::shutdown::Signal) -> Result<()
     let d_url = cfg.value("DISCORD_GATEWAY_URL").unwrap_or_else(|| DISCORD_GATEWAY_DEFAULT.into());
     let d_token = cfg.value("DISCORD_BOT_TOKEN").context("DISCORD_BOT_TOKEN is required")?;
     let d_guild = cfg.value("DISCORD_GUILD_ID").context("DISCORD_GUILD_ID is required")?;
-    let f_url = cfg.value("FLUXER_GATEWAY_URL").context("FLUXER_GATEWAY_URL is required")?;
+    let f_host = cfg.value("FLUXER_HOST").context("FLUXER_HOST is required")?;
     let f_token = cfg.value("FLUXER_BOT_TOKEN").context("FLUXER_BOT_TOKEN is required")?;
     let f_guild = cfg.value("FLUXER_GUILD_ID").context("FLUXER_GUILD_ID is required")?;
+    let endpoints = FluxerEndpoints::discover(&f_host).await?;
 
     // Seed each bot's own user id (== application id) so it's excluded from
     // head-counts even if READY carries no user object (Fluxer).
     let mut d_cfg = GatewayConfig::new(d_url, d_token);
     d_cfg.bot_user_id = cfg.value("DISCORD_APPLICATION_ID");
-    let mut f_cfg = GatewayConfig::new(f_url, f_token);
+    let mut f_cfg = GatewayConfig::new(&endpoints.gateway, f_token);
     f_cfg.bot_user_id = cfg.value("FLUXER_APPLICATION_ID");
 
     let discord = Gateway::connect(d_cfg).await.context("Discord gateway")?;
@@ -72,7 +73,7 @@ pub async fn run(cfg: &Config, mut signal: crate::shutdown::Signal) -> Result<()
                 );
                 let session = if per_user_mode {
                     crate::per_user::bridge_pair_per_user(
-                        cfg, &discord, &d_guild, &fluxer, &f_guild, &pair, signal.clone(),
+                        cfg, &endpoints, &discord, &d_guild, &fluxer, &f_guild, &pair, signal.clone(),
                     )
                     .await
                 } else {

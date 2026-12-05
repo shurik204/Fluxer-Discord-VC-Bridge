@@ -9,10 +9,10 @@
 //! configured channel, and prints the `VOICE_SERVER_UPDATE` (LiveKit endpoint +
 //! token) — confirming both the discovery data and the token shape.
 //!
-//! Needs: FLUXER_GATEWAY_URL, FLUXER_BOT_TOKEN, FLUXER_GUILD_ID,
+//! Needs: FLUXER_HOST, FLUXER_BOT_TOKEN, FLUXER_GUILD_ID,
 //! FLUXER_VOICE_CHANNEL_ID.
 
-use fluxer_gateway::{Gateway, GatewayConfig};
+use fluxer_gateway::{FluxerEndpoints, Gateway, GatewayConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -24,13 +24,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let url = env("FLUXER_GATEWAY_URL")?;
+    let endpoints = FluxerEndpoints::discover(&env("FLUXER_HOST")?).await?;
     let token = env("FLUXER_BOT_TOKEN")?;
     let guild = env("FLUXER_GUILD_ID")?;
     // Optional: a specific channel to join; otherwise we pick the first discovered.
     let wanted = std::env::var("FLUXER_VOICE_CHANNEL_ID").ok().filter(|s| !s.is_empty());
 
-    let gw = Gateway::connect(GatewayConfig::new(url, token)).await?;
+    let gw = Gateway::connect(GatewayConfig::new(endpoints.gateway, token)).await?;
     println!("connected — waiting for the guild snapshot…");
     gw.wait_ready().await;
 

@@ -68,7 +68,7 @@ impl Config {
             Field::new("FLUXER_PUBLIC_KEY", false, false),
             Field::new("FLUXER_CLIENT_ID", false, false),
             Field::new("FLUXER_CLIENT_SECRET", true, false),
-            Field::new("FLUXER_GATEWAY_URL", false, true),
+            Field::new("FLUXER_HOST", false, true),
             Field::new("FLUXER_GUILD_ID", false, true),
             // Auto-discovered by name; only the spike example reads this.
             Field::new("FLUXER_VOICE_CHANNEL_ID", false, false),

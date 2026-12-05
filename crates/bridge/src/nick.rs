@@ -10,8 +10,7 @@ use base64::Engine as _;
 
 /// Discord REST base.
 pub const DISCORD_API: &str = "https://discord.com/api/v10";
-/// Fluxer REST base.
-pub const FLUXER_API: &str = "https://api.fluxer.app/v1";
+pub const DISCORD_MEDIA: &str = "https://cdn.discordapp.com";
 
 /// PATCH a bot's nickname in a guild. `user_id` is the bot's own id (Discord also
 /// accepts `@me`). Rate-limited by the platform, so call it on assignment — not
@@ -79,30 +78,20 @@ pub async fn fetch_user_profile(
     Ok(UserProfile { name, avatar_hash })
 }
 
-/// Avatar CDN base for a REST API base. Fluxer's CDN host is a best guess (its
-/// dev API is undocumented) — a wrong guess just means the avatar is skipped.
-fn cdn_base_for(api_base: &str) -> &'static str {
-    if api_base.contains("fluxer") {
-        "https://cdn.fluxer.app"
-    } else {
-        "https://cdn.discordapp.com"
-    }
-}
-
 /// Best-effort: copy `user_id`'s avatar from their home platform's CDN onto the
 /// pool bot's own **per-guild** avatar. Only `PATCH /guilds/{guild}/members/@me`
 /// accepts `avatar` (Discord bots support this as of 2025-09; Fluxer is
 /// attempted and tolerated if unsupported). Rate-limited, so call on assignment.
 pub async fn set_guild_avatar_from(
     client: &reqwest::Client,
-    source_api: &str,
+    source_media: &str,
     target_api: &str,
     target_token: &str,
     guild: &str,
     user_id: &str,
     avatar_hash: &str,
 ) -> Result<()> {
-    let url = format!("{}/avatars/{user_id}/{avatar_hash}.png?size=128", cdn_base_for(source_api));
+    let url = format!("{source_media}/avatars/{user_id}/{avatar_hash}.png?size=128");
     let bytes = client
         .get(&url)
         .send()

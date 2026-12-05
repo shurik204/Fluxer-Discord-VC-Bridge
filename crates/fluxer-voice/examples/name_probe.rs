@@ -9,7 +9,7 @@
 //! cargo run -p fluxer-voice --example name_probe -- DISCORD_USER_ID
 //! ```
 //!
-//! Needs FLUXER_GATEWAY_URL, FLUXER_GUILD_ID, and the FLUXER_POOL_TOKEN_ and
+//! Needs FLUXER_HOST, FLUXER_GUILD_ID, and the FLUXER_POOL_TOKEN_ and
 //! FLUXER_POOL_APP_ID_ pair for that Discord user ID in `.env`.
 //! The pool bot must be in the server with Connect/Speak.
 //! Optionally FLUXER_VOICE_CHANNEL_ID; otherwise the first voice channel is used.
@@ -17,7 +17,7 @@
 use std::time::Duration;
 
 use bridge_core::{AudioFrame, MixStrategy, SAMPLES_PER_CHANNEL, SAMPLE_RATE};
-use fluxer_gateway::{Gateway, GatewayConfig};
+use fluxer_gateway::{FluxerEndpoints, Gateway, GatewayConfig};
 use fluxer_voice::FluxerVoice;
 
 const DISPLAY_NAME: &str = "Alice (bridge test)";
@@ -53,7 +53,7 @@ async fn probe() -> anyhow::Result<()> {
     let speaker_id = std::env::args().nth(1).ok_or_else(|| {
         anyhow::anyhow!("usage: cargo run -p fluxer-voice --example name_probe -- DISCORD_USER_ID")
     })?;
-    let url = env("FLUXER_GATEWAY_URL")?;
+    let endpoints = FluxerEndpoints::discover(&env("FLUXER_HOST")?).await?;
     let token = env(&format!("FLUXER_POOL_TOKEN_{speaker_id}"))?;
     let bot_id = env(&format!("FLUXER_POOL_APP_ID_{speaker_id}"))?;
     let guild = env("FLUXER_GUILD_ID")?;
@@ -63,7 +63,7 @@ async fn probe() -> anyhow::Result<()> {
     //    (LiveKit set_name is blocked by Fluxer; Fluxer renders voice names from
     //    guild-member data, like Discord.)
     let status = reqwest::Client::new()
-        .patch(format!("https://api.fluxer.app/v1/guilds/{guild}/members/{bot_id}"))
+        .patch(format!("{}/guilds/{guild}/members/{bot_id}", endpoints.api))
         .header("Authorization", format!("Bot {token}"))
         .json(&serde_json::json!({ "nick": DISPLAY_NAME }))
         .send()
@@ -74,7 +74,7 @@ async fn probe() -> anyhow::Result<()> {
     }
 
     // 2. Log in, find the channel, join voice.
-    let gw = Gateway::connect(GatewayConfig::new(url, token)).await?;
+    let gw = Gateway::connect(GatewayConfig::new(endpoints.gateway, token)).await?;
     gw.wait_ready().await;
     let channel = wanted
         .or_else(|| gw.voice_channels(&guild).into_iter().next().map(|c| c.id))

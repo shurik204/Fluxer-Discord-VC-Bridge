@@ -7,8 +7,9 @@
 //!
 //! ```no_run
 //! # async fn demo() -> anyhow::Result<()> {
-//! use fluxer_gateway::{Gateway, GatewayConfig};
-//! let gw = Gateway::connect(GatewayConfig::new("wss://gateway.fluxer.app", "TOKEN")).await?;
+//! use fluxer_gateway::{FluxerEndpoints, Gateway, GatewayConfig};
+//! let endpoints = FluxerEndpoints::discover("fluxer.com").await?;
+//! let gw = Gateway::connect(GatewayConfig::new(endpoints.gateway, "TOKEN")).await?;
 //! gw.wait_ready().await; // channels are now known
 //! for ch in gw.voice_channels("guild_id") {
 //!     println!("{} has {} humans", ch.name, ch.humans);
@@ -19,6 +20,8 @@
 //! ```
 
 mod client;
+mod discovery;
 pub mod protocol;
 
 pub use client::{ChannelOccupancy, Gateway, GatewayConfig, VoiceConnect};
+pub use discovery::FluxerEndpoints;
