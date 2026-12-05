@@ -164,6 +164,9 @@ speaker has a linked bot and one is listening, the shared bot leaves.
 
 Avatars are copied where the platform allows it. Discord supports per-guild bot
 avatars, and Fluxer avatar updates are attempted on a best-effort basis.
+For Discord bot avatars, the bridge fetches Fluxer avatars as WebP and uploads
+still images as PNG and animations as GIF. If Discord rejects the GIF as invalid
+or too large, the bridge retries with a PNG of the first frame.
 
 ### Mixing strategies
 

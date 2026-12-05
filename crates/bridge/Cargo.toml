@@ -24,3 +24,5 @@ reqwest = { version = "0.12", features = ["json"] }
 serde_json = { workspace = true }
 # Encode avatar images as data URIs for the guild-member avatar endpoint.
 base64 = "0.22"
+# Convert Fluxer WebP avatars into Discord-compatible PNG or GIF uploads.
+image = { version = "0.25", default-features = false, features = ["gif", "png", "webp"] }

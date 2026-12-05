@@ -240,7 +240,7 @@ fn receiver_channel(
 #[derive(Clone)]
 struct SpeakerProfiles {
     api: String,
-    media: String,
+    avatar_source: nick::AvatarSource,
     token: String,
     platform: &'static str,
 }
@@ -564,7 +564,7 @@ async fn dress_as_user(
         Err(e) => warn!(%user, nick = %nickname, error = %e, "could not set pool bot nickname"),
     }
     if let Some(hash) = profile.avatar_hash {
-        match nick::set_guild_avatar_from(client, &profiles.media, bot_api, &bot.token, guild, user, &hash).await {
+        match nick::set_guild_avatar_from(client, &profiles.avatar_source, bot_api, &bot.token, guild, user, &hash).await {
             Ok(()) => debug!(%user, "pool bot avatar set to match user"),
             Err(e) => debug!(%user, error = %e, "avatar copy skipped (best-effort)"),
         }
@@ -634,7 +634,7 @@ pub async fn bridge_pair_per_user(
         client.clone(),
         SpeakerProfiles {
             api: nick::DISCORD_API.into(),
-            media: nick::DISCORD_MEDIA.into(),
+            avatar_source: nick::AvatarSource::Discord,
             token: d_token.clone(),
             platform: "discord",
         },
@@ -654,7 +654,7 @@ pub async fn bridge_pair_per_user(
         client.clone(),
         SpeakerProfiles {
             api: endpoints.api.clone(),
-            media: endpoints.media.clone(),
+            avatar_source: nick::AvatarSource::Fluxer(endpoints.media.clone()),
             token: f_token,
             platform: "fluxer",
         },
@@ -795,7 +795,7 @@ mod tests {
             reqwest::Client::new(),
             SpeakerProfiles {
                 api: nick::DISCORD_API.into(),
-                media: nick::DISCORD_MEDIA.into(),
+                avatar_source: nick::AvatarSource::Discord,
                 token: "token".into(),
                 platform: "discord",
             },
