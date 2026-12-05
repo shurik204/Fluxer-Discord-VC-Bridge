@@ -5,15 +5,15 @@
 //! the member.) Nicknames use the explicit-id member route (verified on both);
 //! avatars require the `@me` route and are best-effort.
 
-use std::io::Cursor;
+use std::{borrow::Cow, io::Cursor};
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use image::codecs::gif::{GifEncoder, Repeat};
+use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
 use image::codecs::webp::WebPDecoder;
 use image::metadata::LoopCount;
 use image::{AnimationDecoder, DynamicImage, ImageFormat};
-use reqwest::StatusCode;
+use reqwest::{header::CONTENT_TYPE, StatusCode};
 
 /// Discord REST base.
 pub const DISCORD_API: &str = "https://discord.com/api/v10";
@@ -108,40 +108,53 @@ pub async fn set_guild_avatar_from(
         AvatarSource::Fluxer(media) => (media.as_str(), "webp"),
     };
     let url = format!("{media}/avatars/{user_id}/{avatar_hash}.{extension}?size=128");
-    let bytes = client
+    let response = client
         .get(&url)
         .send()
         .await
         .context("fetching avatar image")?
         .error_for_status()
-        .context("avatar image status")?
-        .bytes()
-        .await
-        .context("reading avatar image")?;
+        .context("avatar image status")?;
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .context("avatar response missing Content-Type")?
+        .to_str()
+        .context("avatar response has invalid Content-Type")?
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let bytes = response.bytes().await.context("reading avatar image")?;
     let target = format!("{target_api}/guilds/{guild}/members/@me");
-    let status = match source {
-        AvatarSource::Discord => {
-            upload_avatar(client, &target, target_token, "image/png", &bytes).await?
-        }
-        AvatarSource::Fluxer(_) => {
+    let (mime, image): (&str, Cow<'_, [u8]>) = match content_type.as_str() {
+        "image/gif" | "image/png" | "image/jpeg" => (&content_type, Cow::Borrowed(&bytes)),
+        "image/webp" => {
             let webp = bytes.clone();
             let (mime, image) =
                 tokio::task::spawn_blocking(move || export_webp(&webp, true)).await??;
-            let status = upload_avatar(client, &target, target_token, mime, &image).await?;
-            if mime == "image/gif"
-                && matches!(
-                    status,
-                    StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
-                )
-            {
-                let (mime, image) =
-                    tokio::task::spawn_blocking(move || export_webp(&bytes, false)).await??;
-                upload_avatar(client, &target, target_token, mime, &image).await?
-            } else {
-                status
-            }
+            (mime, Cow::Owned(image))
         }
+        _ => anyhow::bail!("unsupported avatar Content-Type: {content_type}"),
     };
+    let mut status = upload_avatar(client, &target, target_token, mime, &image).await?;
+    if mime == "image/gif"
+        && matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
+        )
+    {
+        let png = tokio::task::spawn_blocking(move || {
+            if content_type == "image/webp" {
+                return export_webp(&bytes, false).map(|(_, png)| png);
+            }
+            let gif = GifDecoder::new(Cursor::new(bytes)).context("decoding GIF avatar")?;
+            encode_png(DynamicImage::from_decoder(gif)?)
+        })
+        .await??;
+        status = upload_avatar(client, &target, target_token, "image/png", &png).await?;
+    }
     anyhow::ensure!(status.is_success(), "set avatar failed: HTTP {status}");
     Ok(())
 }
@@ -193,19 +206,124 @@ fn export_webp(bytes: &[u8], allow_animation: bool) -> Result<(&'static str, Vec
     } else {
         DynamicImage::from_decoder(decoder)?
     };
+    Ok(("image/png", encode_png(image)?))
+}
+
+fn encode_png(image: DynamicImage) -> Result<Vec<u8>> {
+    let mut output = Cursor::new(Vec::new());
     image
-        .write_to(&mut Cursor::new(&mut output), ImageFormat::Png)
+        .write_to(&mut output, ImageFormat::Png)
         .context("encoding avatar as PNG")?;
-    Ok(("image/png", output))
+    Ok(output.into_inner())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
-    use image::codecs::gif::GifDecoder;
     use image::codecs::webp::WebPEncoder;
-    use image::{ExtendedColorType, ImageEncoder, Rgba};
+    use image::{ExtendedColorType, Frame, ImageEncoder, Rgba, RgbaImage};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn fluxer_webp_url_can_return_gif_bytes() {
+        let red = Rgba([255, 0, 0, 255]);
+        let blue = Rgba([0, 0, 255, 255]);
+        let mut gif = Vec::new();
+        GifEncoder::new(&mut gif)
+            .encode_frames([red, blue].map(|pixel| Frame::new(RgbaImage::from_pixel(1, 1, pixel))))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut download, request, _) = receive_request(&listener).await;
+            assert_eq!(request, "GET /avatars/7/a_hash.webp?size=128 HTTP/1.1\r\n");
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: Image/GIF; parameter=value\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", gif.len());
+            download.write_all(headers.as_bytes()).await.unwrap();
+            download.write_all(&gif).await.unwrap();
+            drop(download);
+
+            let (mut upload, request, body) = receive_request(&listener).await;
+            assert_eq!(request, "PATCH /guilds/5/members/@me HTTP/1.1\r\n");
+            assert_eq!(
+                body["avatar"],
+                format!("data:image/gif;base64,{}", STANDARD.encode(&gif))
+            );
+            upload
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            drop(upload);
+
+            let (mut retry, request, body) = receive_request(&listener).await;
+            assert_eq!(request, "PATCH /guilds/5/members/@me HTTP/1.1\r\n");
+            let png = body["avatar"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("data:image/png;base64,")
+                .unwrap();
+            let frame = image::load_from_memory_with_format(
+                &STANDARD.decode(png).unwrap(),
+                ImageFormat::Png,
+            )
+            .unwrap()
+            .to_rgba8();
+            assert_eq!(frame.dimensions(), (1, 1));
+            assert_eq!(frame.get_pixel(0, 0), &red);
+            retry
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        set_guild_avatar_from(
+            &client,
+            &AvatarSource::Fluxer(origin.clone()),
+            &origin,
+            "token",
+            "5",
+            "7",
+            "a_hash",
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    async fn receive_request(listener: &TcpListener) -> (TcpStream, String, serde_json::Value) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        reader.read_line(&mut request).await.unwrap();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        let body = if body.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        (reader.into_inner(), request, body)
+    }
 
     #[test]
     fn static_webp_is_uploaded_as_png() {
