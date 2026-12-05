@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            target_dir: target
+          - runner: windows-2025
+            platform: windows-x86_64
+            target_dir: D:/bt
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TARGET_DIR: ${{ matrix.target_dir }}
+      CMAKE: cmake
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libglib2.0-dev libssl-dev pkg-config
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Test workspace
+        run: cargo +stable test --locked --release --workspace
+
+      - name: Build bridge
+        run: cargo +stable build --locked --release -p bridge
+
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        run: |
+          mkdir dist
+          tar -czf dist/bridge-linux-x86_64.tar.gz \
+            -C "$CARGO_TARGET_DIR/release" bridge \
+            -C "$GITHUB_WORKSPACE" .env.example README.md
+
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Compress-Archive -Path "$env:CARGO_TARGET_DIR/release/bridge.exe", .env.example, README.md `
+            -DestinationPath dist/bridge-windows-x86_64.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v0.1.${{ github.run_number }}
+        run: |
+          assets=(dist/bridge-linux-x86_64.tar.gz dist/bridge-windows-x86_64.zip)
+          if draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" == true ]]; then
+              gh release upload "$TAG" "${assets[@]}" --clobber
+              gh release edit "$TAG" --draft=false
+            fi
+          else
+            gh release create "$TAG" "${assets[@]}" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          fi

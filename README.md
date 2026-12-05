@@ -74,6 +74,14 @@ Both bots must be members of their respective servers.
 
 ## Quick start
 
+Every push to `main` runs the workspace tests and builds Linux and Windows x64
+archives. After both builds pass, GitHub publishes `v0.1.<workflow run number>`
+for the pushed commit. Download an archive from the repository's **Releases**
+page, extract it, and copy `.env.example` to `.env` beside the executable. Run
+`./bridge` on Linux or `.\bridge.exe` in PowerShell after filling in `.env`.
+
+To build and run from source:
+
 ```powershell
 # Windows
 .\run.ps1
