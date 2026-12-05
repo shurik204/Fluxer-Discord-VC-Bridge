@@ -4,6 +4,8 @@
 //! the preflight check can show you *exactly* what is still unset. The voice
 //! edges (added later) will assert the fields they actually need at start-up.
 
+use std::collections::HashMap;
+
 use bridge_core::MixStrategy;
 
 /// Read an env var, treating empty/whitespace as unset.
@@ -42,6 +44,8 @@ pub struct Config {
     pub mix_strategy_raw: Option<String>,
     pub jitter_frames: usize,
     pub log_dir: String,
+    discord_pool: HashMap<String, PoolBot>,
+    fluxer_pool: HashMap<String, PoolBot>,
 }
 
 impl Config {
@@ -82,7 +86,15 @@ impl Config {
 
         let log_dir = opt("BRIDGE_LOG_DIR").unwrap_or_else(|| "./logs".to_string());
 
-        Self { fields, mix_strategy, mix_strategy_raw, jitter_frames, log_dir }
+        Self {
+            fields,
+            mix_strategy,
+            mix_strategy_raw,
+            jitter_frames,
+            log_dir,
+            discord_pool: read_pool("DISCORD_POOL"),
+            fluxer_pool: read_pool("FLUXER_POOL"),
+        }
     }
 
     /// Look up a field's value by env key (used by the wiring).
@@ -99,14 +111,14 @@ impl Config {
             .collect()
     }
 
-    /// Discord pool bots (represent Fluxer users inside Discord, per-user identity).
-    pub fn discord_pool(&self) -> Vec<PoolBot> {
-        read_pool("DISCORD_POOL")
+    /// Discord pool bots keyed by the Fluxer user they represent.
+    pub fn discord_pool(&self) -> &HashMap<String, PoolBot> {
+        &self.discord_pool
     }
 
-    /// Fluxer pool bots (represent Discord users inside Fluxer).
-    pub fn fluxer_pool(&self) -> Vec<PoolBot> {
-        read_pool("FLUXER_POOL")
+    /// Fluxer pool bots keyed by the Discord user they represent.
+    pub fn fluxer_pool(&self) -> &HashMap<String, PoolBot> {
+        &self.fluxer_pool
     }
 }
 
@@ -118,15 +130,19 @@ pub struct PoolBot {
     pub user_id: String,
 }
 
-/// Read numbered pool credentials `{PREFIX}_TOKEN_N` / `{PREFIX}_APP_ID_N`,
-/// starting at 1, stopping at the first gap.
-fn read_pool(prefix: &str) -> Vec<PoolBot> {
-    let mut bots = Vec::new();
-    for n in 1.. {
-        match (opt(&format!("{prefix}_TOKEN_{n}")), opt(&format!("{prefix}_APP_ID_{n}"))) {
-            (Some(token), Some(user_id)) => bots.push(PoolBot { token, user_id }),
-            _ => break,
-        }
-    }
-    bots
+/// Read complete `{PREFIX}_TOKEN_<speaker_id>` / `{PREFIX}_APP_ID_<speaker_id>` pairs.
+fn read_pool(prefix: &str) -> HashMap<String, PoolBot> {
+    let token_prefix = format!("{prefix}_TOKEN_");
+    std::env::vars_os()
+        .filter_map(|(key, _)| {
+            let key = key.to_str()?;
+            let speaker_id = key.strip_prefix(&token_prefix)?;
+            if speaker_id.is_empty() || !speaker_id.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let token = opt(key)?;
+            let user_id = opt(&format!("{prefix}_APP_ID_{speaker_id}"))?;
+            Some((speaker_id.to_owned(), PoolBot { token, user_id }))
+        })
+        .collect()
 }

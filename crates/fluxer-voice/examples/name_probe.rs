@@ -6,11 +6,12 @@
 //! name). This gates the whole per-user identity feature.
 //!
 //! ```text
-//! cargo run -p fluxer-voice --example name_probe
+//! cargo run -p fluxer-voice --example name_probe -- DISCORD_USER_ID
 //! ```
 //!
-//! Needs, in `.env`: FLUXER_GATEWAY_URL, FLUXER_GUILD_ID, and a pool bot token
-//! FLUXER_POOL_TOKEN_1 (that bot must be in the server with Connect/Speak).
+//! Needs FLUXER_GATEWAY_URL, FLUXER_GUILD_ID, and the FLUXER_POOL_TOKEN_ and
+//! FLUXER_POOL_APP_ID_ pair for that Discord user ID in `.env`.
+//! The pool bot must be in the server with Connect/Speak.
 //! Optionally FLUXER_VOICE_CHANNEL_ID; otherwise the first voice channel is used.
 
 use std::time::Duration;
@@ -49,9 +50,12 @@ fn run() -> anyhow::Result<()> {
 }
 
 async fn probe() -> anyhow::Result<()> {
+    let speaker_id = std::env::args().nth(1).ok_or_else(|| {
+        anyhow::anyhow!("usage: cargo run -p fluxer-voice --example name_probe -- DISCORD_USER_ID")
+    })?;
     let url = env("FLUXER_GATEWAY_URL")?;
-    let token = env("FLUXER_POOL_TOKEN_1")?;
-    let bot_id = env("FLUXER_POOL_APP_ID_1")?; // the pool bot's own user id
+    let token = env(&format!("FLUXER_POOL_TOKEN_{speaker_id}"))?;
+    let bot_id = env(&format!("FLUXER_POOL_APP_ID_{speaker_id}"))?;
     let guild = env("FLUXER_GUILD_ID")?;
     let wanted = std::env::var("FLUXER_VOICE_CHANNEL_ID").ok().filter(|s| !s.is_empty());
 

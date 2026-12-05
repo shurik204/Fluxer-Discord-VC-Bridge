@@ -1,18 +1,15 @@
 //! Per-user bridging mode (active when pool bots are configured).
 //!
-//! Each remote speaker is re-voiced by a dedicated **pool bot** wearing their
+//! Each linked speaker is re-voiced by a dedicated **pool bot** wearing their
 //! name + avatar; pool bots track who's in the channel (connect on join, leave on
 //! leave). **Every** pool bot also *listens*, forwarding what it hears into a
 //! shared per-side channel (tagged with its bot id); the loop de-duplicates so
-//! only one copy per speaker is relayed. Because listening is redundant, no idle
-//! standalone bot is needed, and one bot leaving never pauses the receive — the
-//! dedup fails over to another listener. A standalone **"Bridge"** bot only joins
-//! when it's actually needed:
+//! only one copy per speaker is relayed and reception can fail over to another
+//! listener. A standalone **"Bridge"** bot joins in two cases:
 //!
-//! * **overflow** — more people talk at once than there are pool bots; the Bridge
-//!   bot publishes/plays their mixed audio, or
-//! * **no pool bots on that side** — then the Bridge bot is the only ears + voice
-//!   and stays for the session.
+//! * **unmatched speakers** — the Bridge bot publishes/plays their mixed audio, or
+//! * **no linked speakers present** — the Bridge bot listens on that side so its
+//!   speakers can still be heard across the bridge.
 //!
 //! ```text
 //! Discord speakers ─[all Discord-side bots listen]→ dedup → d_in ─→ Fluxer pool bots
@@ -21,7 +18,7 @@
 //!                                                                      └ overflow → "Bridge"
 //! ```
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -39,7 +36,7 @@ use crate::pool::{self, PoolMember};
 
 const DISCORD_GATEWAY_DEFAULT: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const EVAL_INTERVAL: Duration = Duration::from_millis(1500);
-/// Cap on how long one bot may take to connect, so a stuck join frees its slot.
+/// Cap on how long one bot may take to connect before falling back to the Bridge.
 const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// One audio frame is 20 ms; the overflow mixer runs on that clock.
 const FRAME: Duration = Duration::from_millis(20);
@@ -50,7 +47,7 @@ const BRIDGE_NAME: &str = "Bridge";
 /// Discord's nickname limit (Fluxer matches it).
 const NICK_MAX: usize = 32;
 
-/// Mixes the audio of speakers past the pool into one stream for the Bridge bot,
+/// Mixes the audio of speakers without a pool bot into one stream for the Bridge bot,
 /// on a steady 20 ms tick, so simultaneous overflow speakers don't overwrite each
 /// other on the single fallback voice.
 struct OverflowMixer {
@@ -141,8 +138,7 @@ enum Routed {
     Dropped,
 }
 
-/// Connect one bot to the channel, optionally as the *receiver* (`in_tx` set), so
-/// it forwards every speaker it hears into the shared per-side channel.
+/// Connect one bot to the channel and forward speakers to the shared receiver.
 async fn connect_bot(
     kind: PoolKind,
     cred: &PoolBot,
@@ -150,25 +146,27 @@ async fn connect_bot(
     guild: &str,
     channel: &str,
     own_ids: Vec<String>,
-    in_tx: Option<mpsc::Sender<(String, AudioFrame)>>,
+    in_tx: mpsc::Sender<(String, AudioFrame)>,
 ) -> Result<PoolMember> {
     let member = match kind {
         PoolKind::Fluxer => {
-            let recv = in_tx.map_or(FluxerReceive::None, FluxerReceive::PerSource);
+            let recv = FluxerReceive::PerSource(in_tx);
             pool::connect_fluxer_pool(cred, url, guild, channel, own_ids, recv).await?
         }
         PoolKind::Discord => {
-            let recv = in_tx.map_or(DiscordReceive::None, DiscordReceive::PerSource);
+            let recv = DiscordReceive::PerSource(in_tx);
             pool::connect_discord_pool(cred, url, guild, channel, own_ids, recv).await?
         }
     };
     Ok(member)
 }
 
-/// Result of a background connect, delivered to the bridge loop.
+/// Result of a background join or leave, delivered to the bridge loop.
 enum Ready {
-    Pool { user: String, cred: PoolBot, member: Option<PoolMember> },
+    Pool { user: String, member: Option<PoolMember> },
+    PoolLeft { user: String },
     Bridge { member: Option<PoolMember> },
+    BridgeLeft,
 }
 
 /// One received frame tagged with the bot that forwarded it, so duplicate copies
@@ -240,28 +238,23 @@ fn receiver_channel(
 }
 
 /// Manages every bot in **one** channel: per-user pool bots (all of which also
-/// listen), and an on-demand standalone "Bridge" bot for overflow (or, when the
-/// side has no pool bots, as the sole ears + voice).
+/// listen), and an on-demand standalone "Bridge" bot for unmatched speakers and
+/// for listening when there are no pool bots in the channel.
 struct SideManager {
     kind: PoolKind,
     gateway_url: String,
     guild: String,
     channel: String,
-    /// Number of configured pool credentials for this side.
-    pool_count: usize,
-    idle: VecDeque<PoolBot>,
-    /// Credentials retired this session because their bot couldn't join (bad
-    /// account, or a platform limit on bots-per-channel). Their slots are covered
-    /// by the shared Bridge voice instead of dropped.
-    dead: Vec<PoolBot>,
-    /// remote user → (their pool bot, its credential). Every pool bot also
-    /// listens (redundant listeners), so a bot leaving never pauses the receive.
-    assigned: HashMap<String, (PoolMember, PoolBot)>,
-    connecting: HashSet<String>,
+    /// Remote speaker ID → credentials. Failed joins are retired for the session.
+    creds: HashMap<String, PoolBot>,
+    /// Remote speaker ID → their connected pool bot.
+    assigned: HashMap<String, PoolMember>,
+    /// Speaker IDs with a bot joining or leaving. Wait for a leave before rejoining.
+    pool_busy: HashSet<String>,
     /// The standalone Bridge bot's credentials (the primary account).
     bridge_cred: PoolBot,
     bridge: Option<PoolMember>,
-    bridge_connecting: bool,
+    bridge_busy: bool,
     /// Every one of our bot ids on this side (all pool creds + the Bridge). Passed
     /// to each listener so it never reads a sibling's track — a sibling only relays
     /// the other platform's audio, so reading it is wasted decode/forward the loop
@@ -287,7 +280,7 @@ impl SideManager {
         gateway_url: String,
         guild: &str,
         channel: &str,
-        creds: Vec<PoolBot>,
+        creds: HashMap<String, PoolBot>,
         bridge_cred: PoolBot,
         in_tx: mpsc::Sender<SourceFrame>,
         client: reqwest::Client,
@@ -298,21 +291,19 @@ impl SideManager {
     ) -> Self {
         let (ready_tx, ready_rx) = mpsc::channel(16);
         // Static for the session: every configured pool credential plus the Bridge.
-        let mut own_ids: Vec<String> = creds.iter().map(|c| c.user_id.clone()).collect();
+        let mut own_ids: Vec<String> = creds.values().map(|c| c.user_id.clone()).collect();
         own_ids.push(bridge_cred.user_id.clone());
         Self {
             kind,
             gateway_url,
             guild: guild.to_string(),
             channel: channel.to_string(),
-            pool_count: creds.len(),
-            idle: creds.into(),
-            dead: Vec::new(),
+            creds,
             assigned: HashMap::new(),
-            connecting: HashSet::new(),
+            pool_busy: HashSet::new(),
             bridge_cred,
             bridge: None,
-            bridge_connecting: false,
+            bridge_busy: false,
             own_ids,
             in_tx,
             overflow: OverflowMixer::new(MixStrategy::SoftClip, jitter),
@@ -331,44 +322,55 @@ impl SideManager {
         let gone: Vec<String> =
             self.assigned.keys().filter(|u| !present.contains(*u)).cloned().collect();
         for user in gone {
-            if let Some((member, cred)) = self.assigned.remove(&user) {
+            if let Some(member) = self.assigned.remove(&user) {
                 info!(%user, "user left the channel — pool bot leaving");
-                tokio::spawn(async move { member.close().await });
-                self.idle.push_back(cred);
+                self.pool_busy.insert(user.clone());
+                let tx = self.ready_tx.clone();
+                tokio::spawn(async move {
+                    member.close().await;
+                    let _ = tx.send(Ready::PoolLeft { user }).await;
+                });
             }
         }
-        // 2. Connect a pool bot for each newly-present user, while credentials last.
-        //    Every pool bot also listens, so no single bot's departure pauses the
-        //    receive — the dedup fails over to another listener.
+        // 2. Connect each newly present speaker's linked pool bot.
         for user in present {
-            if self.assigned.contains_key(user) || self.connecting.contains(user) {
+            if self.assigned.contains_key(user) || self.pool_busy.contains(user) {
                 continue;
             }
-            let Some(cred) = self.idle.pop_front() else { break };
-            self.spawn_connect_pool(user.clone(), cred);
+            if let Some(cred) = self.creds.get(user) {
+                self.spawn_connect_pool(user.clone(), cred.clone());
+            }
         }
-        // 3. Standalone Bridge bot: needed as overflow voice for speakers the pool
-        //    can't serve, or (no serviceable pool bots) as the sole ears + voice.
-        //    Use the *effective* pool size — configured minus credentials that
-        //    couldn't join — so a broken/blocked pool slot is covered, not dropped.
-        let effective = self.pool_count.saturating_sub(self.dead.len());
-        let needs_bridge = effective == 0 || present.len() > effective;
-        if needs_bridge && self.bridge.is_none() && !self.bridge_connecting {
-            self.spawn_connect_bridge(effective == 0);
-        } else if !needs_bridge {
+        // 3. The Bridge voices unmatched speakers and listens when there is no
+        //    remote speaker whose linked bot can listen in this channel.
+        let needs_bridge = self.needs_bridge(present);
+        if needs_bridge && self.bridge.is_none() && !self.bridge_busy {
+            self.spawn_connect_bridge();
+        } else if !needs_bridge && !self.assigned.is_empty() {
             if let Some(member) = self.bridge.take() {
                 info!("overflow cleared — Bridge bot leaving");
-                tokio::spawn(async move { member.close().await });
+                self.bridge_busy = true;
+                let tx = self.ready_tx.clone();
+                tokio::spawn(async move {
+                    member.close().await;
+                    let _ = tx.send(Ready::BridgeLeft).await;
+                });
             }
         }
     }
 
+    fn needs_bridge(&self, present: &HashSet<String>) -> bool {
+        present.is_empty()
+            || present.iter().any(|user| !self.creds.contains_key(user))
+            || self.overflow.buffers.keys().any(|user| !self.creds.contains_key(user))
+    }
+
     fn spawn_connect_pool(&mut self, user: String, cred: PoolBot) {
-        self.connecting.insert(user.clone());
+        self.pool_busy.insert(user.clone());
         let (kind, url, guild, channel) =
             (self.kind, self.gateway_url.clone(), self.guild.clone(), self.channel.clone());
         // Every pool bot listens, tagging what it hears with its own id for dedup.
-        let in_tx = Some(receiver_channel(cred.user_id.clone(), self.in_tx.clone()));
+        let in_tx = receiver_channel(cred.user_id.clone(), self.in_tx.clone());
         let own_ids = self.own_ids.clone();
         let tx = self.ready_tx.clone();
         let (client, fetch_api, fetch_token, label) =
@@ -381,25 +383,29 @@ impl SideManager {
                         Some(m)
                     }
                     Ok(Err(e)) => {
-                        warn!(%user, error = %e, "pool bot failed to join; freeing its slot");
+                        warn!(%user, error = %e, "linked pool bot failed to join; falling back to Bridge");
                         None
                     }
                     Err(_) => {
-                        warn!(%user, "pool bot join timed out; freeing its slot");
+                        warn!(%user, "linked pool bot join timed out; falling back to Bridge");
                         None
                     }
                 };
-            let _ = tx.send(Ready::Pool { user, cred, member }).await;
+            if let Err(mpsc::error::SendError(Ready::Pool { member: Some(member), .. })) =
+                tx.send(Ready::Pool { user, member }).await
+            {
+                member.close().await;
+            }
         });
     }
 
-    fn spawn_connect_bridge(&mut self, receiver: bool) {
-        self.bridge_connecting = true;
+    fn spawn_connect_bridge(&mut self) {
+        self.bridge_busy = true;
         let (kind, url, guild, channel) =
             (self.kind, self.gateway_url.clone(), self.guild.clone(), self.channel.clone());
-        // As the sole listener (no pool bots on this side), the Bridge forwards
-        // what it hears too — tagged with its own id, like any other listener.
-        let in_tx = receiver.then(|| receiver_channel(self.bridge_cred.user_id.clone(), self.in_tx.clone()));
+        // Every Bridge connection also listens so it can keep receiving when the
+        // last linked bot leaves, without having to reconnect in a different mode.
+        let in_tx = receiver_channel(self.bridge_cred.user_id.clone(), self.in_tx.clone());
         let own_ids = self.own_ids.clone();
         let (tx, cred, client) = (self.ready_tx.clone(), self.bridge_cred.clone(), self.client.clone());
         tokio::spawn(async move {
@@ -419,35 +425,36 @@ impl SideManager {
                         None
                     }
                 };
-            let _ = tx.send(Ready::Bridge { member }).await;
+            if let Err(mpsc::error::SendError(Ready::Bridge { member: Some(member) })) =
+                tx.send(Ready::Bridge { member }).await
+            {
+                member.close().await;
+            }
         });
     }
 
     fn on_ready(&mut self, ready: Ready) {
         match ready {
-            Ready::Pool { user, cred, member } => {
-                self.connecting.remove(&user);
+            Ready::Pool { user, member } => {
+                self.pool_busy.remove(&user);
                 match member {
                     Some(m) => {
-                        self.assigned.insert(user, (m, cred));
+                        self.overflow.buffers.remove(&user);
+                        self.assigned.insert(user, m);
                     }
-                    // Couldn't join. Retire the credential rather than spinning on
-                    // it forever; the speaker falls back to the shared Bridge voice.
                     None => {
-                        warn!(
-                            bot = %cred.user_id, %user,
-                            "pool bot couldn't join — retiring that slot; speaker uses the shared Bridge voice. \
-                             Check that this bot is in the server with Connect/Speak, or whether the platform \
-                             limits bots per channel."
-                        );
-                        self.dead.push(cred);
+                        self.creds.remove(&user);
                     }
                 }
             }
+            Ready::PoolLeft { user } => {
+                self.pool_busy.remove(&user);
+            }
             Ready::Bridge { member } => {
-                self.bridge_connecting = false;
+                self.bridge_busy = false;
                 self.bridge = member;
             }
+            Ready::BridgeLeft => self.bridge_busy = false,
         }
     }
 
@@ -456,7 +463,7 @@ impl SideManager {
     /// diagnostics).
     async fn route(&mut self, user: &str, frame: AudioFrame) -> Routed {
         match self.assigned.get(user) {
-            Some((member, _)) => {
+            Some(member) => {
                 member.send_frame(frame).await;
                 Routed::Pool
             }
@@ -486,14 +493,13 @@ impl SideManager {
         let dead: Vec<String> = self
             .assigned
             .iter()
-            .filter(|(_, (m, _))| !m.is_connected())
+            .filter(|(_, m)| !m.is_connected())
             .map(|(u, _)| u.clone())
             .collect();
         for user in dead {
-            if let Some((member, cred)) = self.assigned.remove(&user) {
+            if let Some(member) = self.assigned.remove(&user) {
                 warn!(%user, "pool bot lost its connection — dropping");
                 member.close().await;
-                self.idle.push_back(cred);
             }
         }
         if self.bridge.as_ref().is_some_and(|b| !b.is_connected()) {
@@ -504,10 +510,9 @@ impl SideManager {
         }
     }
 
-    /// Leave voice on every bot, draining in-flight connects so none linger.
+    /// Leave voice on connected bots. Pending joins close when delivery fails.
     async fn close_all(mut self) {
-        let mut members: Vec<PoolMember> =
-            self.assigned.drain().map(|(_, (m, _))| m).collect();
+        let mut members: Vec<PoolMember> = self.assigned.into_values().collect();
         if let Some(b) = self.bridge.take() {
             members.push(b);
         }
@@ -516,6 +521,7 @@ impl SideManager {
             let m = match ready {
                 Ready::Pool { member, .. } => member,
                 Ready::Bridge { member } => member,
+                Ready::PoolLeft { .. } | Ready::BridgeLeft => None,
             };
             if let Some(m) = m {
                 members.push(m);
@@ -572,8 +578,7 @@ fn humans_present(gw: &Gateway, guild: &str, channel: &str, bots: &HashSet<Strin
     gw.channel_occupants(guild, channel).into_iter().filter(|u| !bots.contains(u)).collect()
 }
 
-/// Per-user variant of `bridge_pair`. The Bridge bot only joins for overflow (or
-/// when a side has no pool bots); otherwise a pool bot does the listening.
+/// Per-user variant of `bridge_pair`, with the Bridge bot as the shared fallback.
 pub async fn bridge_pair_per_user(
     cfg: &Config,
     discord_gw: &Gateway,
@@ -592,8 +597,8 @@ pub async fn bridge_pair_per_user(
     let client = reqwest::Client::new();
 
     let (fluxer_bots, discord_bots) = (cfg.fluxer_pool(), cfg.discord_pool());
-    let f_pool_ids: HashSet<String> = fluxer_bots.iter().map(|b| b.user_id.clone()).collect();
-    let d_pool_ids: HashSet<String> = discord_bots.iter().map(|b| b.user_id.clone()).collect();
+    let f_pool_ids: HashSet<String> = fluxer_bots.values().map(|b| b.user_id.clone()).collect();
+    let d_pool_ids: HashSet<String> = discord_bots.values().map(|b| b.user_id.clone()).collect();
     // Keep every bot out of the human head-count so the bridge can see a side empty.
     discord_gw.exclude_from_headcount(d_pool_ids.iter().cloned().chain([d_app.clone()]));
     fluxer_gw.exclude_from_headcount(f_pool_ids.iter().cloned().chain([f_app.clone()]));
@@ -617,7 +622,7 @@ pub async fn bridge_pair_per_user(
         f_url.clone(),
         f_guild,
         &pair.fluxer_channel,
-        fluxer_bots,
+        fluxer_bots.clone(),
         PoolBot { token: f_token.clone(), user_id: f_app.clone() },
         f_in_tx,
         client.clone(),
@@ -633,7 +638,7 @@ pub async fn bridge_pair_per_user(
         d_url,
         d_guild,
         &pair.discord_channel,
-        discord_bots,
+        discord_bots.clone(),
         PoolBot { token: d_token, user_id: d_app },
         d_in_tx,
         client.clone(),
@@ -650,7 +655,7 @@ pub async fn bridge_pair_per_user(
     fluxer_side.sync(&present_discord);
     discord_side.sync(&present_fluxer);
 
-    info!("per-user bridge live — pool bots listen; Bridge bot joins only for overflow");
+    info!("per-user bridge live — pool bots voice linked speakers; Bridge bot covers unmatched speakers");
 
     let mut mix_tick = tokio::time::interval(FRAME);
     mix_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -759,6 +764,39 @@ mod tests {
 
     fn tone(v: i16) -> AudioFrame {
         AudioFrame::from_stereo(&[v; FRAME_LEN])
+    }
+
+    #[test]
+    fn fallback_covers_unlinked_speakers_and_empty_channels() {
+        let bot = PoolBot { token: "token".into(), user_id: "5555".into() };
+        let (in_tx, _) = mpsc::channel(1);
+        let mut side = SideManager::new(
+            PoolKind::Fluxer,
+            "wss://example.test/".into(),
+            "1",
+            "2",
+            HashMap::from([("1234".into(), bot)]),
+            PoolBot { token: "default-token".into(), user_id: "6666".into() },
+            in_tx,
+            reqwest::Client::new(),
+            nick::DISCORD_API,
+            "token".into(),
+            "discord",
+            1,
+        );
+
+        let linked = HashSet::from(["1234".into()]);
+        assert!(!side.needs_bridge(&linked));
+        assert!(side.needs_bridge(&HashSet::from(["9999".into()])));
+        assert!(side.needs_bridge(&HashSet::from(["1234".into(), "9999".into()])));
+        assert!(side.needs_bridge(&HashSet::new()));
+
+        side.overflow.push("9999", tone(100));
+        assert!(side.needs_bridge(&linked));
+        side.overflow.buffers.clear();
+
+        side.on_ready(Ready::Pool { user: "1234".into(), member: None });
+        assert!(side.needs_bridge(&linked));
     }
 
     #[test]
